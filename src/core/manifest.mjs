@@ -108,6 +108,17 @@ function validateManifestPath(value) {
   return value.split('/').every((part) => part && part !== '.' && part !== '..');
 }
 
+function validMcpRuntime(runtime) {
+  return runtime?.path === MCP_RUNTIME_DIRECTORY && typeof runtime.sha256 === 'string' && /^[a-f0-9]{64}$/.test(runtime.sha256)
+    && ['device', 'inode'].every((field) => typeof runtime[field] === 'string' && /^\d+$/.test(runtime[field]))
+    && ((runtime.version === undefined && runtime.sourceSha256 === undefined)
+      || (typeof runtime.version === 'string' && runtime.version.trim()
+        && typeof runtime.sourceSha256 === 'string' && /^[a-f0-9]{64}$/.test(runtime.sourceSha256)))
+    && (runtime.storage === undefined || (typeof runtime.storage === 'string' && /^\.linmas-mcp-[a-zA-Z0-9]{6}$/.test(runtime.storage)
+      && ['birthtimeNs', 'storageDevice', 'storageInode', 'storageBirthtimeNs', 'linkInode', 'linkBirthtimeNs']
+        .every((field) => typeof runtime[field] === 'string' && /^\d+$/.test(runtime[field]))));
+}
+
 export function validateScopedManifest(manifest, expectedScope) {
   if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) throw new Error('Manifest must be an object');
   if (manifest.tool !== 'linmas') throw new Error('Manifest tool must be "linmas"');
@@ -116,7 +127,7 @@ export function validateScopedManifest(manifest, expectedScope) {
   if (typeof manifest.version !== 'string' || !manifest.version || !Array.isArray(manifest.skills)) throw new Error('Manifest version and skills are required');
 
   if (manifest.claudeMcp !== undefined) {
-    const { scope, configPath, server, runtime, registered } = manifest.claudeMcp ?? {};
+    const { scope, configPath, server, runtime, nextRuntime, registered } = manifest.claudeMcp ?? {};
     const absolute = (value) => typeof value === 'string' && path.isAbsolute(value) && !value.includes('\0') && path.resolve(value) === value;
     if (scope !== (expectedScope === 'global' ? 'user' : 'project')
       || !absolute(configPath) || typeof registered !== 'boolean'
@@ -124,15 +135,9 @@ export function validateScopedManifest(manifest, expectedScope) {
       || server.args.length !== 2 || !absolute(server.args[0]) || server.args[1] !== '--stdio'
       || typeof server.env?.LINMAS_MCP_INSTALL_ID !== 'string' || Object.keys(server.env).length !== 1
       || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(server.env.LINMAS_MCP_INSTALL_ID)
-      || runtime?.path !== MCP_RUNTIME_DIRECTORY || typeof runtime.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(runtime.sha256)
-      || typeof runtime.device !== 'string' || !/^\d+$/.test(runtime.device)
-      || typeof runtime.inode !== 'string' || !/^\d+$/.test(runtime.inode)
-      || ((runtime.version !== undefined || runtime.sourceSha256 !== undefined)
-        && (typeof runtime.version !== 'string' || !runtime.version.trim()
-          || typeof runtime.sourceSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(runtime.sourceSha256)))
-      || (runtime.storage !== undefined && (typeof runtime.storage !== 'string' || !/^\.linmas-mcp-[a-zA-Z0-9]{6}$/.test(runtime.storage)
-        || !['birthtimeNs', 'storageDevice', 'storageInode', 'storageBirthtimeNs', 'linkInode', 'linkBirthtimeNs']
-          .every((field) => typeof runtime[field] === 'string' && /^\d+$/.test(runtime[field]))))
+      || !validMcpRuntime(runtime)
+      || (nextRuntime !== undefined && (!validMcpRuntime(nextRuntime) || !runtime.storage
+        || !nextRuntime.storage || runtime.storage === nextRuntime.storage))
       || (manifest.claudeMcp.verificationPending !== undefined && (manifest.claudeMcp.verificationPending !== true || registered))) {
       throw new Error('Manifest Claude MCP entry is invalid');
     }

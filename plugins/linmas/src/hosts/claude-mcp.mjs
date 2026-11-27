@@ -37,7 +37,7 @@ function readEntry(configPath) {
     return { exists: Object.hasOwn(servers, NAME), server: servers[NAME] };
   } catch (error) {
     if (error.code === 'ENOENT' && fd === undefined) return { exists: false };
-    throw new Error('Claude MCP configuration could not be read safely.');
+    throw new Error(`Claude MCP configuration could not be read safely at ${configPath}.`);
   } finally {
     if (fd !== undefined) fs.closeSync(fd);
   }
@@ -104,8 +104,9 @@ function copyRuntimeEntry(source, destination) {
 }
 
 export function claudeMcpStatus(target, record, sourceRoot) {
-  if (!record) return 'no registration recorded';
-  if (!belongsToTarget(record, target)) return 'configuration or runtime path changed';
+  if (!record) return lstatMaybe(target.runtimeRoot)
+    ? `no registration recorded. ${claudeMcpRecovery(target)}` : 'no registration recorded';
+  if (!belongsToTarget(record, target)) return `configuration or runtime path changed. ${claudeMcpRecovery(target, record)}`;
   let configuration;
   try {
     const entry = readEntry(target.configPath);
@@ -120,14 +121,33 @@ export function claudeMcpStatus(target, record, sourceRoot) {
     const managedRoot = path.dirname(target.runtimeRoot);
     const anchor = openSafeMutationAnchors(managedRoot, managedRoot);
     try {
-      const installed = managedRuntime(target, record, anchor);
+      const descriptor = activeRuntime(record, anchor);
+      const installed = managedRuntime(target, descriptor, anchor);
       if (!installed?.published || !installed.identity) runtime = 'missing';
-      else runtime = isStale(record.runtime, packagedRuntime(sourceRoot)) ? 'stale' : 'present';
+      else runtime = isStale(descriptor, packagedRuntime(sourceRoot)) ? 'stale' : 'present';
+      if (record.nextRuntime) runtime += ' (refresh interrupted; rerun linmas install)';
     } finally { anchor.close(); }
   } catch (error) {
     runtime = error.runtimeState ?? 'could not verify';
   }
   return `${configuration}, runtime ${runtime}`;
+}
+
+export function claudeMcpLeftovers(target, record) {
+  const managedRoot = path.dirname(target.runtimeRoot);
+  if (!lstatMaybe(managedRoot)) return [];
+  const anchor = openSafeMutationAnchors(managedRoot, managedRoot);
+  try {
+    anchor.assertCurrent();
+    return fs.readdirSync(anchor.parentPath).sort().flatMap((name) => {
+      const location = path.join(managedRoot, name);
+      if (name === '.linmas-install.lock') {
+        return [`Scope lock at ${location}. If no Linmas installer or uninstaller is running in this scope, move the lock aside before retrying.`];
+      }
+      if (!name.startsWith('.linmas-mcp-') || [record?.runtime.storage, record?.nextRuntime?.storage].includes(name)) return [];
+      return [`Unreferenced MCP staging path: ${location}. Verify it is unused, then move it to a backup location.`];
+    });
+  } finally { anchor.close(); }
 }
 
 function lstatMaybe(location) {
@@ -139,8 +159,32 @@ function sameNode(left, right) {
   return left && right && left.dev === right.dev && left.ino === right.ino && left.birthtimeNs === right.birthtimeNs;
 }
 
-function runtimeError(target, state, storage) {
-  const error = new Error(`MCP runtime was ${state}. Move ${target.runtimeRoot} to a backup location${storage ? ` and move ${path.join(path.dirname(target.runtimeRoot), storage)} into the same backup location if it exists` : ''}. Run linmas uninstall --all --agent claude ${target.scope === 'project' ? `--project ${shellQuote(target.root)}` : '--scope global'} --yes, then rerun your original install if you want to restore MCP.`);
+function storagePaths(target, record) {
+  return [record?.runtime.storage, record?.nextRuntime?.storage].filter(Boolean)
+    .map((name) => path.join(path.dirname(target.runtimeRoot), name));
+}
+
+function originalConfigTarget(target, record) {
+  if (target.scope !== 'global' || target.serverPath !== record.server.args[0] || target.configPath === record.configPath
+    || path.basename(record.configPath) !== '.claude.json') return null;
+  const env = { ...target.env, CLAUDE_CONFIG_DIR: path.dirname(record.configPath) };
+  return { ...target, configPath: record.configPath, env };
+}
+
+function claudeMcpRecovery(target, record) {
+  const locations = [target.runtimeRoot, ...storagePaths(target, record)].map(shellQuote).join(', ');
+  const original = record && originalConfigTarget(target, record);
+  const remove = `/absolute/path/to/claude mcp remove --scope ${target.cliScope} ${NAME}`;
+  const command = claudeMcpDiagnosticCommand(target) ?? `cd ${shellQuote(target.root)} && ${remove}`;
+  const originalCommand = original && (claudeMcpDiagnosticCommand(original)
+    ?? `CLAUDE_CONFIG_DIR=${shellQuote(original.env.CLAUDE_CONFIG_DIR)} ${remove}`);
+  const mismatch = record && !belongsToTarget(record, target)
+    ? ` Recorded configuration: ${record.configPath}. Recorded server: ${record.server.args[0]}.` : '';
+  return `To recover MCP while keeping the skills, move ${locations} to a backup location if present. If the linmas entry is yours, run ${command} to remove it.${original ? ` Use ${originalCommand} for the recorded configuration.` : ''}${mismatch} Then rerun your original linmas install with the same scope.`;
+}
+
+function runtimeError(target, state, record) {
+  const error = new Error(`MCP runtime was ${state}. ${claudeMcpRecovery(target, record)}`);
   error.runtimeState = state;
   return error;
 }
@@ -153,26 +197,37 @@ function storageLink(storage) {
   return path.join(storage, 'runtime');
 }
 
-function managedRuntime(target, record, anchor, { duringPublish = false } = {}) {
-  const { runtime } = record;
+function matchesLink(location, link, runtime) {
+  return link?.isSymbolicLink() && String(link.ino) === runtime.linkInode
+    && String(link.birthtimeNs) === runtime.linkBirthtimeNs && fs.readlinkSync(location) === storageLink(runtime.storage);
+}
+
+function activeRuntime(record, anchor) {
+  const location = path.join(anchor.parentPath, MCP_RUNTIME_DIRECTORY);
+  return record.nextRuntime && matchesLink(location, lstatMaybe(location), record.nextRuntime) ? record.nextRuntime : record.runtime;
+}
+
+function managedRuntime(target, runtime, anchor, { backingOnly = false } = {}) {
   const location = path.join(anchor.parentPath, MCP_RUNTIME_DIRECTORY);
   anchor.assertCurrent();
-  const published = lstatMaybe(location);
+  const published = backingOnly ? null : lstatMaybe(location);
   if (!published && !runtime.storage) return null;
-  const fail = (state) => runtimeError(target, state, runtime.storage);
+  const fail = (state) => {
+    const error = new Error(`MCP runtime was ${state}.`);
+    error.runtimeState = state;
+    return error;
+  };
   let storage;
   let directory = location;
   try {
     if (runtime.storage) {
       const storagePath = path.join(anchor.parentPath, runtime.storage);
       storage = lstatMaybe(storagePath);
-      if ((published && (!published.isSymbolicLink() || String(published.ino) !== runtime.linkInode
-        || String(published.birthtimeNs) !== runtime.linkBirthtimeNs
-        || fs.readlinkSync(location) !== storageLink(runtime.storage)))
+      if ((published && !matchesLink(location, published, runtime))
         || (storage && (!storage.isDirectory() || String(storage.dev) !== runtime.storageDevice
           || String(storage.ino) !== runtime.storageInode || String(storage.birthtimeNs) !== runtime.storageBirthtimeNs))) throw fail('replaced');
       if (!storage) return published ? { published } : null;
-      if (!duringPublish && fs.readdirSync(storagePath).some((name) => name !== 'runtime')) throw fail('modified');
+      if (fs.readdirSync(storagePath).some((name) => name !== 'runtime')) throw fail('modified');
       directory = path.join(storagePath, 'runtime');
     }
     const identity = lstatMaybe(directory);
@@ -187,7 +242,7 @@ function managedRuntime(target, record, anchor, { duringPublish = false } = {}) 
       if (digest !== runtime.sha256) throw fail('modified');
     } finally { fs.closeSync(input.fd); }
     anchor.assertCurrent();
-    const current = lstatMaybe(location);
+    const current = backingOnly ? null : lstatMaybe(location);
     if (((published || current) && !sameNode(published, current)) || !sameNode(identity, lstatMaybe(directory))
       || (storage && !sameNode(storage, lstatMaybe(path.join(anchor.parentPath, runtime.storage))))) throw fail('replaced');
     return { published, storage, identity };
@@ -203,109 +258,133 @@ function removeStorage(managedRoot, storagePath, expected, runtimeIdentity) {
     if (!sameNode(expected, anchor.parentIdentity)) throw new Error(`MCP runtime storage changed: ${storagePath}`);
     if (runtimeIdentity) removeSafeLeaf(managedRoot, path.join(storagePath, 'runtime'), runtimeIdentity);
     anchor.assertCurrent();
-    // The enclosing directory may contain unrecognized recovery data. Remove only an empty container.
-    fs.rmdirSync(path.join(anchor.rootPath, path.basename(storagePath)));
+    const location = path.join(anchor.rootPath, path.basename(storagePath));
+    const name = `.linmas-mcp-cleanup-${randomUUID()}`;
+    const quarantine = path.join(anchor.rootPath, name);
+    if (!sameNode(expected, lstatMaybe(location)) || lstatMaybe(quarantine)) {
+      throw new Error(`MCP runtime storage changed: ${storagePath}`);
+    }
+    fs.renameSync(location, quarantine);
+    try {
+      if (!sameNode(expected, lstatMaybe(quarantine))) throw new Error('MCP runtime storage changed during cleanup.');
+      fs.rmdirSync(quarantine);
+    } catch (error) {
+      try {
+        if (lstatMaybe(quarantine) && !lstatMaybe(location)) fs.renameSync(quarantine, location);
+      } catch {
+        throw new Error(`MCP cleanup retained data at ${path.join(managedRoot, name)}.`, { cause: error });
+      }
+      throw error;
+    }
   } finally { anchor.close(); }
 }
 
-function copyRuntime(sourceRoot, target, anchor, source, previous, saveRecord) {
+function removeOldStorage(target, runtime, old, warn) {
+  const managedRoot = path.dirname(target.runtimeRoot);
+  const location = path.join(managedRoot, runtime.storage);
+  try {
+    if (old?.storage) removeStorage(managedRoot, location, old.storage, old.identity);
+  } catch (error) { warn(location, error.message); }
+}
+
+function reconcileRuntime(target, record, anchor, saveRecord, warn) {
+  if (!record.nextRuntime) return;
+  const { nextRuntime, ...previous } = record;
+  const runtime = activeRuntime(record, anchor);
+  const active = managedRuntime(target, runtime, anchor);
+  if (!active?.published || !active.identity) return;
+  saveRecord({ ...previous, runtime });
+  if (runtime === nextRuntime) {
+    try {
+      const old = managedRuntime(target, previous.runtime, anchor, { backingOnly: true });
+      removeOldStorage(target, previous.runtime, old, warn);
+    } catch (error) { warn(storagePaths(target, previous)[0], error.message); }
+  } else {
+    warn(storagePaths(target, { runtime: nextRuntime })[0], 'Interrupted refresh staging. Verify it is unused before moving it to a backup location.');
+  }
+}
+
+function copyRuntime(sourceRoot, target, anchor, source, previous, saveRecord, warn) {
   const managedRoot = path.dirname(target.runtimeRoot);
   const destination = path.join(anchor.parentPath, MCP_RUNTIME_DIRECTORY);
   anchor.assertCurrent();
-  if (!previous && lstatMaybe(destination)) throw new Error(`MCP runtime destination already exists: ${target.runtimeRoot}`);
+  if (!previous && lstatMaybe(destination)) {
+    throw new Error(`MCP runtime destination already exists: ${target.runtimeRoot}. ${claudeMcpRecovery(target)}`);
+  }
+  const siblings = new Set(fs.readdirSync(anchor.parentPath));
   const staging = fs.mkdtempSync(path.join(anchor.parentPath, '.linmas-mcp-'));
   const storage = path.basename(staging);
   const storagePath = path.join(managedRoot, storage);
   let stage;
-  let identity;
-  let runtimeIdentity;
   let published;
-  let linkCreated = false;
-  let previousMoved;
   let saved = false;
   try {
-    // ponytail: mkdtemp returns a name. Pin its private directory before copying anything.
+    // ponytail: Node cannot return an fd from mkdtemp. Preserve unrecorded staging on failure.
+    const created = lstatMaybe(staging);
     stage = openDirectoryNoFollow(staging);
-    if ((stage.identity.mode & 0o777n) !== 0o700n || stage.identity.uid !== BigInt(process.getuid()) || fs.readdirSync(stage.path).length) {
+    const identity = stage.identity;
+    if (!sameNode(created, identity) || (identity.mode & 0o777n) !== 0o700n
+      || identity.uid !== BigInt(process.getuid()) || fs.readdirSync(stage.path).length
+      || fs.readdirSync(anchor.parentPath).some((name) => name !== storage && !siblings.has(name))) {
       throw new Error('MCP runtime staging directory could not be authenticated.');
     }
-    identity = stage.identity;
     const stagedRuntime = path.join(stage.path, 'runtime');
     fs.mkdirSync(stagedRuntime, { mode: 0o700 });
     const output = openDirectoryNoFollow(stagedRuntime);
     try {
       if (fs.readdirSync(output.path).length) throw new Error('MCP runtime staging contents could not be authenticated.');
-      runtimeIdentity = output.identity;
       for (const entry of MCP_RUNTIME_ENTRIES) copyRuntimeEntry(path.join(sourceRoot, entry), path.join(output.path, entry));
       const sha256 = digestDirectory(output.path);
       if (sha256 !== source.sourceSha256 || loadLinmasVersion(path.join(output.path, 'package.json')) !== source.version) {
         throw new Error('Packaged MCP runtime changed after preview. Rerun linmas install.');
       }
-      anchor.assertCurrent();
-      if (!sameNode(identity, lstatMaybe(staging)) || !sameNode(output.identity, lstatMaybe(stagedRuntime))) {
-        throw new Error('MCP runtime staging directory changed.');
-      }
-      if (previous) {
-        const old = managedRuntime(target, previous, anchor);
-        if (!old?.published || !old.identity) throw new Error('MCP runtime disappeared during refresh. Rerun linmas install.');
-        const backup = path.join(stage.path, 'previous');
-        fs.renameSync(destination, backup);
-        previousMoved = old;
-        if (!sameNode(old.published, lstatMaybe(backup))) throw runtimeError(target, 'replaced', previous.runtime.storage);
-      }
-      // POSIX rename can overwrite an empty directory. symlink creates the public path exclusively.
-      fs.symlinkSync(storageLink(storage), destination, 'dir');
-      linkCreated = true;
-      const link = lstatMaybe(destination);
-      if (!link?.isSymbolicLink() || fs.readlinkSync(destination) !== storageLink(storage)) {
-        throw new Error('MCP runtime destination changed during publication.');
-      }
-      published = link;
+      const stagedLink = path.join(stage.path, 'publish');
+      fs.symlinkSync(storageLink(storage), stagedLink, 'dir');
+      const link = lstatMaybe(stagedLink);
       const runtime = {
         path: MCP_RUNTIME_DIRECTORY, sha256, ...source,
         device: String(output.identity.dev), inode: String(output.identity.ino), birthtimeNs: String(output.identity.birthtimeNs),
         storage, storageDevice: String(identity.dev), storageInode: String(identity.ino), storageBirthtimeNs: String(identity.birthtimeNs),
-        linkInode: String(published.ino), linkBirthtimeNs: String(published.birthtimeNs)
+        linkInode: String(link.ino), linkBirthtimeNs: String(link.birthtimeNs)
       };
-      if (!managedRuntime(target, { runtime }, anchor, { duringPublish: true })?.identity) {
+      const old = previous && checkRuntime(target, previous, () => managedRuntime(target, previous.runtime, anchor));
+      if (previous && (!old?.published || !old.identity)) throw runtimeError(target, 'missing', previous);
+      // Persist both link identities before switching so a subsequent run can resolve either state.
+      const refresh = previous && { ...previous, nextRuntime: runtime };
+      if (refresh) saveRecord(refresh);
+      anchor.assertCurrent();
+      if (!sameNode(identity, lstatMaybe(staging)) || !sameNode(output.identity, lstatMaybe(stagedRuntime))
+        || !matchesLink(stagedLink, lstatMaybe(stagedLink), runtime)) {
+        throw new Error('MCP runtime staging directory changed.');
+      }
+      if (old) {
+        if (!sameNode(old.published, lstatMaybe(destination))) throw runtimeError(target, 'replaced', refresh);
+        fs.renameSync(stagedLink, destination);
+      } else {
+        // link creates the destination exclusively while retaining the verified symlink inode.
+        try { fs.linkSync(stagedLink, destination); }
+        catch (error) {
+          if (error.code !== 'EEXIST') throw error;
+          throw new Error(`MCP runtime destination already exists: ${target.runtimeRoot}. ${claudeMcpRecovery(target)}`, { cause: error });
+        }
+        published = link;
+        fs.unlinkSync(stagedLink);
+      }
+      if (!matchesLink(destination, lstatMaybe(destination), runtime) || !managedRuntime(target, runtime, anchor)?.identity) {
         throw new Error('MCP runtime disappeared during publication.');
       }
-      const oldStorage = previous?.runtime.storage;
-      saveRecord(runtime);
+      saveRecord(previous ? { ...previous, runtime } : {
+        scope: target.cliScope, configPath: target.configPath, runtime
+      });
       saved = true;
-      if (previousMoved) {
-        const backupPath = path.join(storagePath, 'previous');
-        if (oldStorage) {
-          const oldPath = path.join(managedRoot, oldStorage);
-          removeStorage(managedRoot, oldPath, previousMoved.storage, previousMoved.identity);
-        }
-        removeSafeLeaf(managedRoot, backupPath, previousMoved.published);
-      }
+      if (old) removeOldStorage(target, previous.runtime, old, warn);
     } finally { fs.closeSync(output.fd); }
   } catch (error) {
-    try {
-      if (linkCreated && !published) throw error;
-      if (!saved && published) removeSafeLeaf(managedRoot, target.runtimeRoot, published);
-      if (!saved && previousMoved && previous.runtime.storage) {
-        const backup = path.join(stage.path, 'previous');
-        if (sameNode(previousMoved.published, lstatMaybe(backup))) {
-          // link() restores the old symlink and its inode without overwriting a competing entry.
-          fs.linkSync(backup, destination);
-          removeSafeLeaf(managedRoot, path.join(storagePath, 'previous'), previousMoved.published);
-          previousMoved = undefined;
-        }
-      }
-      // A legacy directory cannot be restored with a no-clobber rename. Preserve it for recovery.
-      if (previousMoved || !identity || saved) throw error;
-      removeStorage(managedRoot, storagePath, identity, runtimeIdentity);
-    } catch {
-      const recovery = previousMoved && !saved
-        ? ` Inspect ${path.join(storagePath, 'previous')}. If it contains your prior runtime, move it back to ${target.runtimeRoot} once that path is free.`
-        : '';
-      throw new Error(`MCP runtime setup retained data at ${storagePath}. ${error.code === 'EEXIST' ? `Destination already exists: ${target.runtimeRoot}.` : error.message}${recovery}`, { cause: error });
+    if (!saved && published) {
+      try { removeSafeLeaf(managedRoot, target.runtimeRoot, published); }
+      catch { throw new Error(`MCP runtime setup retained ${target.runtimeRoot} and ${storagePath}. ${claudeMcpRecovery(target)}`, { cause: error }); }
     }
-    if (error.code === 'EEXIST') throw new Error(`MCP runtime destination already exists: ${target.runtimeRoot}`);
-    throw error;
+    throw new Error(`MCP runtime setup retained staging at ${storagePath}. ${error.message} Inspect it with linmas doctor before retrying.`, { cause: error });
   } finally { if (stage) fs.closeSync(stage.fd); }
 }
 
@@ -322,12 +401,53 @@ function findClaude(target) {
   return null;
 }
 
-function invoke(target, cli, args, runner = spawnSync) {
+function invoke(target, cli, args, runner = spawnSync, capture = false) {
   return runner(cli.binary, ['mcp', ...args], {
     cwd: target.root,
     env: { ...target.env, HOME: target.homedir, PATH: cli.searchPath, PWD: target.root },
-    shell: false, stdio: 'ignore', timeout: 10000, killSignal: 'SIGKILL'
+    shell: false, stdio: capture ? ['ignore', 'pipe', 'pipe'] : 'ignore',
+    encoding: 'utf8', maxBuffer: 64 * 1024, timeout: 10000, killSignal: 'SIGKILL'
   });
+}
+
+function confirmsAbsence(target, cli, runner) {
+  if (!cli) return false;
+  for (const location of alternateUserConfigs(target)) {
+    let entry;
+    try { entry = readEntry(location); }
+    catch { throw new Error(`Could not verify possible Claude user configuration at ${location}. The runtime and record were retained.`); }
+    if (entry.exists) {
+      throw new Error(`A possible Claude user configuration at ${location} still has a linmas entry. The runtime and record were retained. If the entry is yours, remove it in that configuration and retry.`);
+    }
+  }
+  try {
+    // Claude has no --scope for get. Its effective lookup also covers other namesakes in this cwd.
+    const result = invoke(target, cli, ['get', NAME], runner, true);
+    const absent = /^No MCP server named "linmas"\. (?:Run `claude mcp add` to add one\.|Configured servers: [^\r\n]+|Did you mean "[^"\r\n]+"\? Run `claude mcp list` to see all\.|\.mcp\.json servers are awaiting approval — run `claude` in this directory to review them\.)$/u;
+    return result.status === 1 && !result.error && !result.signal && result.stdout === ''
+      && absent.test(result.stderr?.trimEnd()) && !readEntry(target.configPath).exists;
+  } catch { return false; }
+}
+
+function alternateUserConfigs(target) {
+  if (target.scope !== 'global') return [];
+  const dirs = new Set([path.dirname(target.configPath), target.homedir, path.join(target.homedir, '.claude')]);
+  const configs = [];
+  for (const dir of dirs) {
+    let names;
+    try { names = fs.readdirSync(dir); }
+    catch (error) {
+      if (error.code === 'ENOENT') continue;
+      throw new Error(`Could not check possible Claude user configurations under ${dir}. The runtime and record were retained.`);
+    }
+    for (const name of names) {
+      if (name === '.config.json' || /^\.claude.*\.json$/.test(name)) {
+        const location = path.join(dir, name);
+        if (location !== target.configPath) configs.push(location);
+      }
+    }
+  }
+  return configs;
 }
 
 function cliArguments(target, server) {
@@ -336,44 +456,75 @@ function cliArguments(target, server) {
 }
 
 export function claudeMcpDiagnosticCommand(target, server) {
+  const cli = findClaude(target);
+  if (!cli) return null;
   const config = target.env.CLAUDE_CONFIG_DIR ? `CLAUDE_CONFIG_DIR=${shellQuote(target.env.CLAUDE_CONFIG_DIR)} ` : '';
   const args = cliArguments(target, server);
   if (server) args[4] = shellQuote(args[4]);
-  return `cd ${shellQuote(target.root)} && ${config}claude mcp ${args.join(' ')}`;
+  return `cd ${shellQuote(target.root)} && ${config}${shellQuote(cli.binary)} mcp ${args.join(' ')}`;
 }
 
-export function installClaudeMcp(target, sourceRoot, preview, runner, hasClaudeSkills) {
+function checkRuntime(target, record, action) {
+  try { return action(); }
+  catch (error) {
+    if (error.runtimeState) throw runtimeError(target, error.runtimeState, record);
+    throw error;
+  }
+}
+
+export function installClaudeMcp(target, sourceRoot, preview, runner, hasClaudeSkills, warn) {
   return updateScopedManifest(target.root, target.scope, (manifest, save, anchor) => {
     if (!hasClaudeSkills(manifest)) return 'no-skills';
     let record = manifest.claudeMcp;
-    if (record && !belongsToTarget(record, target)) return 'configuration-mismatch';
     const server = serverFor(target, record?.server.env.LINMAS_MCP_INSTALL_ID ?? preview.server.env.LINMAS_MCP_INSTALL_ID);
     if (!isDeepStrictEqual(server, preview.server)
       || !isDeepStrictEqual(packagedRuntime(sourceRoot), preview.source)
-      || Boolean(record && isStale(record.runtime, preview.source)) !== preview.refresh) return 'preview-changed';
+      || Boolean(record && belongsToTarget(record, target) && isStale(record.runtime, preview.source)) !== preview.refresh) return 'preview-changed';
 
     const before = readEntry(target.configPath);
+    const mismatch = record && !belongsToTarget(record, target);
+    if (record) {
+      const paths = [MCP_RUNTIME_DIRECTORY, ...storagePaths(target, record).map((location) => path.basename(location))];
+      const removed = paths.every((name) => !lstatMaybe(path.join(anchor.parentPath, name)));
+      if (removed && !before.exists) {
+        const cli = findClaude(target);
+        const original = originalConfigTarget(target, record);
+        if (confirmsAbsence(target, cli, runner)
+          && (!original || (!readEntry(original.configPath).exists && confirmsAbsence(original, cli, runner)))) record = undefined;
+      }
+      if (mismatch && record) {
+        throw new Error(`Claude Code MCP configuration or runtime path changed. ${claudeMcpRecovery(target, record)}`);
+      }
+    }
+    if (!record && lstatMaybe(path.join(anchor.parentPath, MCP_RUNTIME_DIRECTORY))) {
+      throw new Error(`MCP runtime destination already exists: ${target.runtimeRoot}. ${claudeMcpRecovery(target)}`);
+    }
     if (before.exists && (!record || !isDeepStrictEqual(before.server, server))) return record ? 'foreign-runtime-retained' : 'foreign';
     const saveRecord = (next) => {
-      save({ ...manifest, claudeMcp: next });
-      record = next;
+      const updated = { server, registered: false, ...next };
+      save({ ...manifest, claudeMcp: updated });
+      record = updated;
     };
     const markRegistered = () => {
       if (record.registered) return;
       const { verificationPending, ...confirmed } = record;
       saveRecord({ ...confirmed, registered: true });
     };
-    if (before.exists) markRegistered();
     if (record) {
-      const runtime = managedRuntime(target, record, anchor);
+      const runtime = checkRuntime(target, record, () => {
+        reconcileRuntime(target, record, anchor, saveRecord, warn);
+        return managedRuntime(target, activeRuntime(record, anchor), anchor);
+      });
       if (!runtime?.published || !runtime.identity) {
-        throw new Error('Managed MCP runtime is missing. Run uninstall --all with the same Claude scope, then rerun linmas install.');
+        throw runtimeError(target, 'missing', record);
+      }
+      if (before.exists) markRegistered();
+      if (isStale(record.runtime, preview.source) && !record.runtime.storage) {
+        throw new Error(`The directory-based MCP runtime needs a one-time migration. ${claudeMcpRecovery(target, record)}`);
       }
     }
-    if (!record || preview.refresh) {
-      copyRuntime(sourceRoot, target, anchor, preview.source, record, (runtime) => {
-        saveRecord(record ? { ...record, runtime } : { scope: target.cliScope, configPath: target.configPath, server, runtime, registered: false });
-      });
+    if (!record || isStale(record.runtime, preview.source)) {
+      copyRuntime(sourceRoot, target, anchor, preview.source, record, saveRecord, warn);
     }
 
     const current = readEntry(target.configPath);
@@ -384,7 +535,6 @@ export function installClaudeMcp(target, sourceRoot, preview, runner, hasClaudeS
     }
     const cli = findClaude(target);
     if (!cli) {
-      if (record.verificationPending) return 'verification-failed';
       if (record.registered) saveRecord({ ...record, registered: false });
       return 'missing-cli';
     }
@@ -403,48 +553,57 @@ export function installClaudeMcp(target, sourceRoot, preview, runner, hasClaudeS
       return 'registered';
     }
     if (after.exists) return 'foreign-runtime-retained';
-    if (wasPending || result.status === 0 || (result.error && result.error.code !== 'ENOENT')) return 'verification-failed';
+    if (result.error?.code === 'ENOENT' && wasPending) return 'missing-cli';
+    if (wasPending || result.status === 0 || result.signal || (result.error && result.error.code !== 'ENOENT')) return 'verification-failed';
     const { verificationPending, ...failed } = record;
     saveRecord(failed);
     return result.error?.code === 'ENOENT' ? 'missing-cli' : 'registration-failed';
   });
 }
 
-export function uninstallClaudeMcp(target, expected, runner, hasClaudeSkills) {
+export function uninstallClaudeMcp(target, expected, runner, hasClaudeSkills, warn) {
   return updateScopedManifest(target.root, target.scope, (manifest, save, anchor) => {
-    const record = manifest.claudeMcp;
+    let record = manifest.claudeMcp;
     if (!record || hasClaudeSkills(manifest)) return 'unchanged';
-    if (!isDeepStrictEqual(record, expected) || !belongsToTarget(record, target)) return 'configuration-mismatch';
+    if (!isDeepStrictEqual(record, expected)) return 'configuration-mismatch';
+    if (!belongsToTarget(record, target)) {
+      throw new Error(`Claude Code MCP configuration or runtime path changed. ${claudeMcpRecovery(target, record)}`);
+    }
     const current = readEntry(target.configPath);
     if (current.exists && !isDeepStrictEqual(current.server, record.server)) return 'foreign';
-    let runtime = managedRuntime(target, record, anchor);
-    const cli = current.exists ? findClaude(target) : null;
+    const inspect = () => checkRuntime(target, record, () => managedRuntime(target, activeRuntime(record, anchor), anchor));
+    inspect();
+    const cli = findClaude(target);
     // ponytail: Claude removes by name. Use conditional removal if Claude exposes it.
     const before = readEntry(target.configPath);
     if (before.exists) {
       if (!isDeepStrictEqual(before.server, record.server)) return 'foreign';
       if (!current.exists) return 'configuration-mismatch';
       if (!cli) return 'missing-cli';
-      try { invoke(target, cli, cliArguments(target), runner); }
+      let result;
+      try { result = invoke(target, cli, cliArguments(target), runner); }
       catch { return 'removal-interrupted'; }
       const after = readEntry(target.configPath);
       if (after.exists) return isDeepStrictEqual(after.server, record.server) ? 'removal-failed' : 'foreign';
-      runtime = managedRuntime(target, record, anchor);
-    } else if (record.verificationPending) {
-      return 'verification-failed';
+      if (result.status !== 0 || result.error || result.signal || alternateUserConfigs(target).length) {
+        if (!confirmsAbsence(target, cli, runner)) return 'verification-failed';
+      }
+    } else {
+      if (!cli) return 'absence-missing-cli';
+      if (!confirmsAbsence(target, cli, runner)) return 'verification-failed';
     }
 
+    checkRuntime(target, record, () => reconcileRuntime(target, record, anchor, (next) => {
+      save({ ...manifest, claudeMcp: next });
+      record = next;
+    }, warn));
+    const runtime = inspect();
+    const managedRoot = path.dirname(target.runtimeRoot);
+    if (runtime?.storage) removeStorage(managedRoot, path.join(managedRoot, activeRuntime(record, anchor).storage), runtime.storage, runtime.identity);
+    if (runtime?.published) removeSafeLeaf(managedRoot, target.runtimeRoot, runtime.published);
     const next = { ...manifest };
     delete next.claudeMcp;
     save(next);
-    try {
-      const managedRoot = path.dirname(target.runtimeRoot);
-      if (runtime?.storage) removeStorage(managedRoot, path.join(managedRoot, record.runtime.storage), runtime.storage, runtime.identity);
-      if (runtime?.published) removeSafeLeaf(managedRoot, target.runtimeRoot, runtime.published);
-    } catch (error) {
-      save(manifest);
-      throw error;
-    }
     return 'removed';
   });
 }

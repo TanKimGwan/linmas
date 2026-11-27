@@ -526,6 +526,9 @@ function acquireScopeLock(scopeRoot) {
       try { removeSafeLeaf(agentsRoot, path.join(agentsRoot, lockName), identity); }
       catch (cleanupCause) { cause.cleanupErrors = [...(cause.cleanupErrors ?? []), cleanupCause]; }
     }
+    if (!created && cause.code === 'EEXIST') {
+      throw new Error(`Scope lock at ${path.join(agentsRoot, lockName)}. If no Linmas installer or uninstaller is running in this scope, move the lock aside before retrying.`, { cause });
+    }
     throw cause;
   } finally { anchor.close(); }
   return () => removeSafeLeaf(agentsRoot, path.join(agentsRoot, lockName), identity);
@@ -910,14 +913,14 @@ export function applyScopedInstallPlan(plan, { allowReplaceUnmanaged = false, al
   }
 }
 
-export function planScopedUninstall({ manifest, targets, scope, scopeRoot, skillNames = [], agents, uninstallAll = false }) {
+export function planScopedUninstall({ manifest, targets, scope, scopeRoot, skillNames = [], agents, uninstallAll = false, allowMissingSkills = false }) {
   validateScopedManifest(manifest, scope);
   if (!uninstallAll && !skillNames.length) throw new Error('uninstall requires a skill or --all');
   const selectedAgents = normalizeAgents(agents);
   const selectedSkills = new Set(uninstallAll ? manifest.skills.map((skill) => skill.id) : skillNames.flatMap((name) => {
     const entry = manifest.skills.find((skill) => matchesSkillIdentifier(skill.id, name));
-    if (!entry) throw new Error(`skill is not managed in ${scope} scope: ${name}`);
-    return [entry.id];
+    if (!entry && !allowMissingSkills) throw new Error(`skill is not managed in ${scope} scope: ${name}`);
+    return entry ? [entry.id] : [];
   }));
   const operations = [];
   const skipped = [];

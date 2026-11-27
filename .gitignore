@@ -19,6 +19,8 @@ pnpm-debug.log*
 # Local Claude config
 .claude/settings.local.json
 .claude/worktrees/
+/.agents/linmas-mcp
+/.agents/.linmas-mcp-*
 
 # Private documentation stays ignored; only the four reviewed v0.9.0 drafts are shared
 AGENTS.md

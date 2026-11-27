@@ -33,7 +33,7 @@ Codex adalah integrasi native utama dan jalur referensi untuk OpenAI Build Week 
 | AI agent atau surface | Tingkat kompatibilitas | Surface Linmas yang tersedia |
 | --- | --- | --- |
 | Codex | **Utama / native** | Plugin Git marketplace, sebelas skill, tujuh native MCP tool, managed skill directory, dan review melalui provider Codex. |
-| Claude Code | **Adapter instalasi terkelola** | Managed installation sebelas skill. Provider Claude API merupakan integrasi terpisah dan bukan bukti perilaku runtime Claude Code. Registrasi native Linmas MCP plugin untuk Claude Code tidak diklaim. |
+| Claude Code | **Adapter instalasi terkelola** | Installer mengelola sebelas skill. Registrasi MCP opsional tersedia dari source checkout dan pada rilis berikutnya. Provider Claude API adalah integrasi terpisah. Dukungan form elicitation di Claude Code masih belum diverifikasi. |
 | Gemini CLI dan AI coding agent lain | **Portabel / manual** | Import atau adaptasi instruksi `skills/linmas-*/SKILL.md` jika agent mendukung project instruction atau user instruction yang setara. Belum ada installer, provider adapter, registrasi MCP, atau klaim parity khusus Gemini. |
 
 Kompatibilitas portabel mencakup isi instruksi defensif, bukan instalasi otomatis atau perilaku runtime yang identik. Human review, otorisasi, dan safety boundary Linmas tetap berlaku pada setiap host.
@@ -180,7 +180,7 @@ Ini adalah instalasi plugin marketplace Codex. Linmas tidak otomatis muncul di k
 
 ## Instalasi managed skill dengan Linmas
 
-Jalankan `npx --yes linmas@0.9.3 install` untuk membuka wizard interaktif. Untuk memilih scope project dan metode secara eksplisit:
+Paket npm 0.9.3 hanya memasang skill. Jalankan `npx --yes linmas@0.9.3 install` untuk membuka wizard interaktif. Untuk memilih scope project dan metode secara eksplisit:
 
 ```bash
 npx --yes linmas@0.9.3 install --skill linmas-secure-code-reviewer --agent claude --scope project --project "$PWD" --method symlink --yes
@@ -205,7 +205,15 @@ node bin/linmas.mjs uninstall --skill linmas-secure-code-reviewer --agent claude
 node bin/linmas.mjs uninstall --skill linmas-secure-code-reviewer --agent claude --scope project --project /path/to/project --yes
 ```
 
-Edit lokal dan file tanpa catatan ownership Linmas yang valid akan dipertahankan. `--yes` tidak menyetujui penggantian file yang diubah atau unmanaged; gunakan preview interaktif dan konfirmasi backup. Installer ini menulis file skill dan manifest miliknya; installer tidak memasang plugin MCP Codex, credential, hooks, atau kebijakan repository. Skill yang memerlukan `linmas_review_decide` membutuhkan plugin MCP Linmas untuk memakai tool tersebut; file skill saja tidak menyediakan MCP server.
+Edit lokal dan file tanpa catatan ownership Linmas yang valid akan dipertahankan. `--yes` mengonfirmasi preview, termasuk registrasi MCP. Penggantian file yang diubah atau unmanaged memerlukan konfirmasi backup interaktif. Gunakan `--no-mcp` untuk memasang skill saja atau `--dry-run` untuk melihat preview. Jika setup MCP yang dikonfirmasi gagal, perintah mengembalikan kode keluar nonnol dan skill tetap terpasang. Pasang plugin MCP Codex melalui marketplace.
+
+Dari source checkout ini dan pada rilis berikutnya, installer menawarkan registrasi server stdio `linmas` melalui CLI Claude Code. Scope global Linmas memakai scope `user` Claude. Scope `project` menambahkan entri ke `.mcp.json` di proyek dan Claude Code mungkin meminta persetujuan. Installer menyalin runtime ke direktori privat di bawah `.agents` dan mendaftarkan path absolut ke `.agents/linmas-mcp/mcp/server.mjs`. Claude Code menjalankan server dengan `node` dari PATH-nya. Jika CLI Claude belum tersedia, pemasangan skill tetap berhasil. Jalankan ulang `linmas install` setelah CLI tersedia. Perintah yang sama memperbarui runtime terkelola yang tidak diubah pengguna. Restart sesi Claude Code setelah refresh.
+
+Registrasi dan runtime bergantung pada mesin serta path checkout. Tambahkan `.agents/linmas-mcp` dan `.agents/.linmas-mcp-*` ke `.gitignore` proyek. Jangan commit entri `linmas` di `.mcp.json`. Uninstall sebelum memindahkan proyek dan pasang ulang di setiap checkout. Setelah uninstall, Claude Code dapat menyisakan objek `mcpServers` kosong di `.mcp.json`.
+
+Jika uninstall mempertahankan runtime karena registrasi belum bisa diverifikasi, gunakan checkout dan direktori konfigurasi Claude yang sama. Periksa `claude mcp get linmas`. Jika entri itu milik instalasi ini, jalankan `claude mcp remove --scope project linmas` dari direktori proyek atau `claude mcp remove --scope user linmas` dari home untuk instalasi global. Ulangi perintah uninstall scoped Linmas yang sama. Setelah uninstall legacy tanpa scope, gunakan perintah scoped yang dicetak Linmas. Pertahankan runtime sampai Claude mengonfirmasi entri sudah tidak ada. Jika proyek berpindah, runtime berubah, atau runtime lama perlu dimigrasikan, cadangkan path MCP yang disebutkan installer, hapus entri jika milik checkout ini, lalu ulangi perintah install semula. Skill yang terpasang tetap tersedia. Gunakan `linmas doctor` untuk menemukan path staging yang tertinggal dan pindahkan setelah memastikan path tersebut sudah tidak digunakan.
+
+Smoke test manual pada Claude Code 2.1.332, Linux, dan Node.js 24 menggunakan scope project dan layout runtime berbasis symlink. Claude Code menampilkan tujuh tool. Uninstall menghapus entri `linmas` dan menyisakan `{"mcpServers": {}}` di `.mcp.json`.
 
 Perintah install/uninstall lama tanpa opsi scope dan manifest host versi 1 tetap tersedia. Untuk migrasi Claude global, perintah legacy dan installer managed memakai lokasi yang sama, `$CLAUDE_CONFIG_DIR/skills/<skill>` (default `$HOME/.claude/skills/<skill>`). Arsipkan dan verifikasi direktori serta manifest legacy, hapus entri v1, lalu pasang salinan global managed; menjalankan uninstall legacy setelah install scoped dapat menghapus salinan pengganti. Untuk instalasi legacy Claude Code, buat lalu verifikasi arsip pada sistem POSIX:
 
