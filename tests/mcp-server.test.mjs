@@ -604,6 +604,7 @@ test('proof create requires explicit write confirmation and verifies its own res
     const entries = (await fs.readdir(root)).sort();
     const prepared = await dispatch('linmas_proof_create', args);
     assert.equal(prepared.status, 'prepared');
+    assert.equal(prepared.write.confirmed, false);
     assert.deepEqual((await fs.readdir(root)).sort(), entries);
     const executed = await dispatch('linmas_proof_create', { ...args, confirm_write: true });
     assert.equal(executed.status, 'executed');
@@ -611,11 +612,49 @@ test('proof create requires explicit write confirmation and verifies its own res
     assert.equal(executed.verification.integrity, 'valid');
     const reopened = await dispatch('linmas_proof_verify', { workspace_root: root, bundle_path: 'new-bundle' });
     assert.equal(reopened.status, 'verified');
+    assert.equal(reopened.verification.integrity, 'valid');
     assert.equal(reopened.verification.manifestSha256, executed.verification.manifestSha256);
     await assert.rejects(dispatch('linmas_proof_create', { ...args, confirm_write: true }), /already exists|WRITE_TARGET_EXISTS/);
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
+});
+
+test('proof prepare and execute both reject a receipt missing a source finding', async (t) => {
+  const root = await setup();
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  await fs.writeFile(path.join(root, 'before.json'), JSON.stringify(capsule({ findings: [reviewFinding('F-1', 'High')] })));
+  const entries = (await fs.readdir(root)).sort();
+  const server = createStdioServer();
+  for (const confirmWrite of [false, true]) {
+    const response = await server.handle({
+      jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'linmas_proof_create', arguments: {
+        workspace_root: root, source_path: 'before.json', bundle_path: 'bundle', confirm_write: confirmWrite,
+        reviewer: { label: 'Fixture', principal: null }, findings: [], statement: 'Review remains required.'
+      } }
+    });
+    assert.equal(response.result.isError, true);
+    assert.equal(response.result.structuredContent.error.code, 'INPUT_FIELD_INVALID');
+    assert.deepEqual((await fs.readdir(root)).sort(), entries);
+  }
+});
+
+test('only proof operations require the workspace root to report a usable inode', async (t) => {
+  const root = await setup();
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const canonical = await fs.realpath(root);
+  const lstat = fs.lstat;
+  t.mock.method(fs, 'lstat', async (target, options) => {
+    const stat = await lstat(target, options);
+    if (target === canonical) stat.ino = options?.bigint ? 0n : 0;
+    return stat;
+  });
+  const dispatch = createLinmasDispatcher();
+  const prepared = await dispatch('linmas_review_prepare', { workspace_root: canonical, input_text: 'fixture' });
+  assert.equal(prepared.status, 'prepared');
+  await assert.rejects(dispatch('linmas_proof_verify', { workspace_root: canonical, bundle_path: 'bundle' }), {
+    toolCode: 'invalid_path', message: /workspace_root changed/
+  });
 });
 
 test('MCP capsule proof checks the source location again after reading the descriptor', async (t) => {
@@ -694,10 +733,13 @@ test('MCP proof create settles timeout cleanup before returning', async (t) => {
   t.after(() => fs.rm(fixture, { recursive: true, force: true }));
   const root = await fs.realpath(fixture);
   const entries = (await fs.readdir(root)).sort();
-  const create = (bundlePath) => createLinmasDispatcher()('linmas_proof_create', {
-    workspace_root: root, source_path: 'before.json', bundle_path: bundlePath, confirm_write: true, timeout_ms: 100,
-    reviewer: { label: 'Fixture', principal: null }, findings: [], statement: 'Review remains required.'
-  });
+  const server = createStdioServer();
+  const create = async (bundlePath) => (await server.handle({
+    jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'linmas_proof_create', arguments: {
+      workspace_root: root, source_path: 'before.json', bundle_path: bundlePath, confirm_write: true, timeout_ms: 100,
+      reviewer: { label: 'Fixture', principal: null }, findings: [], statement: 'Review remains required.'
+    } }
+  })).result.structuredContent;
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const mkdir = fs.mkdir;
   const claim = t.mock.method(fs, 'mkdir', async (target, ...args) => {
@@ -705,9 +747,33 @@ test('MCP proof create settles timeout cleanup before returning', async (t) => {
     if (process.platform !== 'win32' ? target === path.join(root, 'cancelled') : target.endsWith('.staging')) t.mock.timers.tick(100);
     return result;
   });
-  await assert.rejects(create('cancelled'), { toolCode: 'timeout' });
+  assert.equal((await create('cancelled')).error?.code, 'MCP_TIMEOUT');
   assert.deepEqual((await fs.readdir(root)).sort(), entries);
   claim.mock.restore();
+
+  const writeFile = fs.writeFile;
+  const lateWrite = t.mock.method(fs, 'writeFile', async (target, ...args) => {
+    if (target.includes('.late-io.') && target.endsWith('report.md')) {
+      t.mock.timers.tick(100);
+      throw Object.assign(new Error('synthetic late write error'), { code: 'EIO' });
+    }
+    return writeFile(target, ...args);
+  });
+  assert.equal((await create('late-io')).error?.code, 'MCP_TIMEOUT');
+  assert.deepEqual((await fs.readdir(root)).sort(), entries);
+  lateWrite.mock.restore();
+
+  const unlink = fs.unlink;
+  const failedCleanup = t.mock.method(fs, 'unlink', async (target) => {
+    if (target === path.join(root, '.cleanup-failed.lock')) {
+      t.mock.timers.tick(100);
+      throw Object.assign(new Error('synthetic lock cleanup error'), { code: 'EACCES' });
+    }
+    return unlink(target);
+  });
+  assert.equal((await create('cleanup-failed')).error?.code, 'ARTIFACT_WRITE_FAILED');
+  assert.deepEqual((await fs.readdir(root)).sort(), ['.cleanup-failed.lock', ...entries]);
+  failedCleanup.mock.restore();
 
   const rename = fs.rename;
   t.mock.method(fs, 'rename', async (from, to) => {

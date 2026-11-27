@@ -63,6 +63,69 @@ async function leftovers(root) {
   return (await fs.readdir(root)).filter((name) => name.startsWith('.'));
 }
 
+for (const point of ['lock stat', 'staging lstat', 'staging inode', 'claim lstat', 'parent inode']) {
+  test(`identity failure at ${point} leaves no workspace entries and permits retry`, { skip: skip && point === 'claim lstat' }, async (t) => {
+    const { root, source, receipt } = await fixture(t);
+    const destination = path.join(root, 'bundle');
+    const entries = await fs.readdir(root);
+    const failure = Object.assign(new Error('synthetic identity failure'), { code: 'EIO' });
+    const fsApi = {
+      ...fs,
+      async open(target, ...args) {
+        const handle = await fs.open(target, ...args);
+        if (point === 'lock stat' && target === path.join(root, '.bundle.lock')) {
+          t.mock.method(handle, 'stat', async () => { throw failure; });
+        }
+        return handle;
+      },
+      async lstat(target, options) {
+        const stat = await fs.lstat(target, options);
+        if (point === 'staging lstat' && target.endsWith('.staging')) throw failure;
+        if (point === 'claim lstat' && target === destination) throw failure;
+        if ((point === 'parent inode' && target === root && options?.bigint) ||
+            (point === 'staging inode' && target.endsWith('.staging'))) stat.ino = 0n;
+        return stat;
+      }
+    };
+    await assert.rejects(writeProofBundle(destination, source, receipt, { fsApi }), {
+      category: 'write', message: /identity failure|identity could not be established|usable inode/
+    });
+    assert.deepEqual(await fs.readdir(root), entries);
+    assert.equal((await writeProofBundle(destination, source, receipt)).path, destination);
+  });
+}
+
+for (const missingBirthtime of ['zero', 'ctime']) {
+  test(`Linux proof writes and cleans up when birthtime is reported as ${missingBirthtime}`, { skip: process.platform !== 'linux' }, async (t) => {
+    const { root, source, receipt } = await fixture(t);
+    const destination = path.join(root, 'bundle');
+    const reportBirthtime = (stat) => {
+      stat.birthtimeNs = missingBirthtime === 'zero' ? 0n : stat.ctimeNs;
+      return stat;
+    };
+    const fsApi = {
+      ...fs,
+      async lstat(target, options) {
+        const stat = await fs.lstat(target, options);
+        return options?.bigint ? reportBirthtime(stat) : stat;
+      },
+      async open(target, ...args) {
+        const handle = await fs.open(target, ...args);
+        const stat = handle.stat.bind(handle);
+        t.mock.method(handle, 'stat', async (options) => reportBirthtime(await stat(options)));
+        return handle;
+      }
+    };
+    await assert.rejects(writeProofBundle(destination, source, receipt, {
+      fsApi: { ...fsApi, rename: failingMoveFs(destination).rename }
+    }), /synthetic rename failure/);
+    await assert.rejects(fs.lstat(destination), { code: 'ENOENT' });
+    assert.deepEqual(await leftovers(root), []);
+    await writeProofBundle(destination, source, receipt, { fsApi });
+    assert.equal((await verifyProofBundle(destination)).integrity, 'valid');
+  });
+}
+
 async function snapshot(target) {
   const stat = await fs.lstat(target);
   const entries = stat.isDirectory() && !stat.isSymbolicLink() ? (await fs.readdir(target)).sort() : null;
@@ -361,7 +424,9 @@ test('T13 B a third-party empty directory created before the put-back is not rep
       return fs.rename(from, to);
     }
   });
-  await assert.rejects(writeProofBundle(destination, source, receipt, { fsApi }), /could not be written/);
+  await assert.rejects(writeProofBundle(destination, source, receipt, { fsApi }), {
+    category: 'write', message: /^proof bundle could not be written: cleanup failed \(\.bundle\.[^/\\]+\.release\)$/
+  });
   assert.notEqual(thirdPartyIno, null);
   assert.equal((await fs.lstat(destination)).ino, thirdPartyIno, 'the third-party directory was replaced');
   // The swapped-in directory is kept, moved under the private release name.
@@ -389,6 +454,38 @@ test('T13 B a non-directory swapped in for the claim is put back without replaci
   assert.equal(swapped, true);
   assert.equal(await fs.readFile(destination, 'utf8'), 'other data');
   assert.deepEqual(await leftovers(root), []);
+});
+
+test('put-back reports the private release name if its own claim is replaced', { skip }, async (t) => {
+  const { root, source, receipt } = await fixture(t);
+  const destination = path.join(root, 'bundle');
+  let moved = false;
+  let inspections = 0;
+  const fsApi = failingMoveFs(destination, {
+    async rename(from, to) {
+      if (from === destination && to.endsWith('.release')) {
+        await fs.rename(destination, path.join(root, 'initial-claim'));
+        await fs.mkdir(destination);
+        await fs.writeFile(path.join(destination, 'foreign.txt'), 'preserve');
+        await fs.rename(destination, to);
+        moved = true;
+      } else await fs.rename(from, to);
+    }
+  });
+  fsApi.lstat = async (target, options) => {
+    if (moved && target === destination && options?.bigint && ++inspections === 2) {
+      await fs.rename(destination, path.join(root, 'put-back-claim'));
+      await fs.mkdir(destination);
+    }
+    return fs.lstat(target, options);
+  };
+  const releaseName = '.bundle.fixture.release';
+  await assert.rejects(writeProofBundle(destination, source, receipt, { fsApi, randomId: () => 'fixture' }), {
+    category: 'write', message: `proof bundle could not be written: cleanup failed (${releaseName})`
+  });
+  assert.deepEqual(await fs.readdir(destination), []);
+  assert.deepEqual(await leftovers(root), [releaseName]);
+  assert.equal(await fs.readFile(path.join(root, releaseName, 'foreign.txt'), 'utf8'), 'preserve');
 });
 
 test('T13 B a failed put-back removes its own empty claim and keeps the entry under the private name', { skip }, async (t) => {
@@ -436,7 +533,9 @@ test('T13 round 2 B a swapped-in file is not put back over a third-party file at
       return fs.rename(from, to);
     }
   });
-  await assert.rejects(writeProofBundle(destination, source, receipt, { fsApi }), /could not be written/);
+  await assert.rejects(writeProofBundle(destination, source, receipt, { fsApi }), {
+    category: 'write', message: /^proof bundle could not be written: cleanup failed \(\.bundle\.[^/\\]+\.release\)$/
+  });
   assert.equal(swapped, true);
   assert.equal(await fs.readFile(destination, 'utf8'), 'third-party file', 'the third-party file was overwritten');
   const kept = await leftovers(root);

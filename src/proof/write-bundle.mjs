@@ -22,25 +22,14 @@ export async function writeProofBundle(destination, source, receipt, { fsApi = f
   if (validatedReceipt.subject.kind !== source.kind || validatedReceipt.subject.sha256 !== source.sourceSha256) throw inputError('receipt does not bind to proof source');
   try { assertReceiptFindingsMatchSource(source.findings, validatedReceipt.findings); }
   catch (cause) { throw inputError(`receipt finding binding is invalid: ${cause.message}`, cause); }
-  const requested = path.resolve(destination);
-  const requestedParent = path.dirname(requested);
-  const parentStat = await safeLstat(requestedParent, fsApi);
-  if (parentStat.isSymbolicLink()) throw inputError('proof bundle parent cannot contain a symlink');
-  if (!parentStat.isDirectory()) throw inputError('proof bundle parent must be a directory');
-  // Canonicalize inherited prefixes (e.g. macOS /var -> /private/var) so benign
-  // system symlinks are accepted. Path-based writes require a stable workspace
-  // and destination parent for the duration of the call.
-  const parent = await canonicalParent(requestedParent, fsApi);
-  await assertNoSymlinkPath(parent, fsApi);
-  const resolved = path.join(parent, path.basename(requested));
-  try { await fsApi.lstat(resolved); throw inputError('proof bundle destination already exists'); } catch (error) { if (error instanceof ProofError) throw error; if (error?.code !== 'ENOENT') throw inputError('proof bundle destination could not be inspected', error); }
-
-  const lockPath = path.join(parent, `.${path.basename(resolved)}.lock`);
-  const stage = path.join(parent, `.${path.basename(resolved)}.${randomId()}.staging`);
+  let resolved;
+  let lockPath;
+  let stage;
   let lock;
   let lockIdentity;
   let stageCreated = false;
   let stageIdentity;
+  let stageHandle;
   let claim = null;
   let committed = false;
   let failure;
@@ -53,6 +42,21 @@ export async function writeProofBundle(destination, source, receipt, { fsApi = f
   }
 
   try {
+    const requested = path.resolve(destination);
+    const requestedParent = path.dirname(requested);
+    const parentStat = await safeLstat(requestedParent, fsApi, { bigint: true });
+    if (parentStat.isSymbolicLink()) throw inputError('proof bundle parent cannot contain a symlink');
+    if (!parentStat.isDirectory()) throw inputError('proof bundle parent must be a directory');
+    if (parentStat.ino === 0n) throw writeError('proof bundle parent does not report a usable inode');
+    // Canonicalize inherited prefixes (e.g. macOS /var -> /private/var). Path-based
+    // writes require a stable workspace and destination parent throughout the call.
+    const parent = await canonicalParent(requestedParent, fsApi);
+    await assertNoSymlinkPath(parent, fsApi);
+    resolved = path.join(parent, path.basename(requested));
+    try { await fsApi.lstat(resolved); throw inputError('proof bundle destination already exists'); } catch (error) { if (error instanceof ProofError) throw error; if (error?.code !== 'ENOENT') throw inputError('proof bundle destination could not be inspected', error); }
+    lockPath = path.join(parent, `.${path.basename(resolved)}.lock`);
+    stage = path.join(parent, `.${path.basename(resolved)}.${randomId()}.staging`);
+
     throwIfAborted(signal);
     try { lock = await fsApi.open(lockPath, 'wx', 0o600); }
     catch (cause) {
@@ -60,13 +64,16 @@ export async function writeProofBundle(destination, source, receipt, { fsApi = f
       // Name only the lock file, never the absolute path from the cause.
       throw new ProofError(`proof bundle could not be written: a lock file (${path.basename(lockPath)}) already exists next to the destination; if no other proof create is running, the lock is stale and can be removed`, 'write', 2);
     }
-    lockIdentity = identity(await lock.stat({ bigint: true }));
+    const lockStat = await lock.stat({ bigint: true });
+    if (lockStat.ino === 0n) throw writeError('proof bundle lock identity could not be established');
+    lockIdentity = identity(lockStat);
     throwIfAborted(signal);
     await fsApi.mkdir(stage, { mode: 0o700 });
     stageCreated = true;
     const stageStat = await fsApi.lstat(stage, { bigint: true });
     if (!stageStat.isDirectory() || stageStat.ino === 0n) throw writeError('proof bundle staging directory identity could not be established');
     stageIdentity = identity(stageStat);
+    stageHandle = await pinDirectory(stage, stageStat, fsApi);
     throwIfAborted(signal);
     const artifactEntries = [];
     for (const file of bundleFiles(source, validatedReceipt)) artifactEntries.push(await writeArtifact(stage, file, fsApi, signal));
@@ -90,7 +97,7 @@ export async function writeProofBundle(destination, source, receipt, { fsApi = f
     throwIfAborted(signal);
     if (validateStage) await validateStage(stage);
     throwIfAborted(signal);
-    if (!sameIdentity(stageIdentity, await fsApi.lstat(stage, { bigint: true }))) throw writeError('proof bundle staging directory changed');
+    if (!sameIdentity(stageIdentity, await fsApi.lstat(stage, { bigint: true }), stageHandle)) throw writeError('proof bundle staging directory changed');
     // The early lstat above is only a fast failure. On POSIX, rename() replaces
     // an existing EMPTY directory, so anything created at the destination since
     // then would be silently overwritten. Claim the destination exclusively
@@ -103,8 +110,10 @@ export async function writeProofBundle(destination, source, receipt, { fsApi = f
       claim = await claimDestination(resolved, fsApi);
       throwIfAborted(signal);
     }
-    // Settle lock cleanup before publishing while the POSIX claim reserves the destination.
-    await releaseLock();
+    // Settle lock cleanup, then recheck the POSIX claim immediately before rename.
+    // A process with access to the parent can still replace the claim in between.
+    try { await releaseLock(); }
+    catch (cause) { throw new CleanupError(cause); }
     if (claim && !await stillClaimed(resolved, claim, fsApi)) { claim = null; throw inputError('proof bundle destination already exists'); }
     throwIfAborted(signal);
     // Rename is the commit point. Cancellation never removes a published bundle.
@@ -116,26 +125,35 @@ export async function writeProofBundle(destination, source, receipt, { fsApi = f
     committed = true;
     return { path: resolved, manifest };
   } catch (cause) {
-    failure = cause instanceof ProofError || cause?.toolCode || cause?.code === 'ABORT_ERR' ? cause
-      : writeError(`proof bundle could not be written: ${cause.message}`, cause);
+    if (signal?.aborted && !(cause instanceof CleanupError)) failure = cancellationError();
+    else if (!stage || cause instanceof ProofError || cause?.toolCode || cause?.code === 'ABORT_ERR') failure = cause;
+    else failure = writeError(`proof bundle could not be written: ${cause.message}`, cause);
     throw failure;
   } finally {
     const cleanup = [];
     if (lock) cleanup.push(releaseLock);
-    if (claim && !committed) cleanup.push(() => releaseClaim(resolved, claim, fsApi, path.join(parent, `.${path.basename(resolved)}.${randomId()}.release`)));
-    if (stageCreated && !committed) cleanup.push(() => removeOwned(stage, stageIdentity, fsApi, 'staging directory', (target) => fsApi.rm(target, { recursive: true })));
+    if (claim && !committed) cleanup.push(() => releaseClaim(resolved, claim, fsApi, path.join(path.dirname(resolved), `.${path.basename(resolved)}.${randomId()}.release`)));
+    if (stageCreated && !committed) cleanup.push(() => removeOwned(stage, stageIdentity, fsApi, 'staging directory',
+      (target) => stageIdentity ? fsApi.rm(target, { recursive: true }) : fsApi.rmdir(target), stageHandle));
+    if (stageHandle) cleanup.push(() => stageHandle.close());
     const errors = [];
     for (const remove of cleanup) {
       try { await remove(); } catch (cause) { errors.push(cause); }
     }
-    if (errors.length) throw writeError('proof bundle could not be written: cleanup failed', new AggregateError(failure ? [failure, ...errors] : errors));
+    if (errors.length && !committed) {
+      const releaseName = errors.find((error) => error instanceof CleanupError && error.releaseName)?.releaseName;
+      throw new CleanupError(new AggregateError(failure ? [failure, ...errors] : errors), releaseName);
+    }
   }
 }
 
-async function removeOwned(target, owned, fsApi, label, remove) {
+async function removeOwned(target, owned, fsApi, label, remove, pinned) {
   try {
-    const current = await fsApi.lstat(target, { bigint: true });
-    if (!sameIdentity(owned, current)) throw writeError(`proof bundle ${label} changed before cleanup`);
+    // An exclusively created lock or still-empty stage can be removed without
+    // an identity if the operation neither follows links nor recurses.
+    if (owned && !sameIdentity(owned, await fsApi.lstat(target, { bigint: true }), pinned)) {
+      throw writeError(`proof bundle ${label} changed before cleanup`);
+    }
     await remove(target);
   } catch (cause) {
     if (cause?.code !== 'ENOENT') throw cause;
@@ -149,19 +167,51 @@ async function claimDestination(target, fsApi) {
     throw cause;
   }
   try {
-    return identity(await fsApi.lstat(target, { bigint: true }));
+    const stat = await fsApi.lstat(target, { bigint: true });
+    if (!stat.isDirectory() || stat.ino === 0n) throw writeError('proof bundle destination claim identity could not be established');
+    return identity(stat);
   } catch (cause) {
+    try { await fsApi.rmdir(target); }
+    catch (error) {
+      if (error?.code !== 'ENOENT') throw new CleanupError(new AggregateError([cause, error]));
+    }
     if (cause?.code === 'ENOENT') throw inputError('proof bundle destination already exists', cause);
     throw cause;
   }
 }
 
-// dev+ino identify the directory; ctimeNs also catches a replacement that
-// reused the inode number where the filesystem has fine-grained timestamps.
+// dev+ino+birthtimeNs identify the entry, including across a rename. ctimeNs
+// also checks that an empty destination claim has not changed before the move.
 function identity(stat) { return { dev: stat.dev, ino: stat.ino, birthtimeNs: stat.birthtimeNs, ctimeNs: stat.ctimeNs }; }
 
-function sameIdentity(owned, current) {
-  return owned && owned.ino !== 0n && owned.dev === current.dev && owned.ino === current.ino && owned.birthtimeNs === current.birthtimeNs;
+function sameInode(owned, current) {
+  return owned.ino !== 0n && owned.dev === current.dev && owned.ino === current.ino;
+}
+
+function sameIdentity(owned, current, pinned) {
+  return sameInode(owned, current) && (Boolean(pinned) || owned.birthtimeNs === current.birthtimeNs);
+}
+
+function birthtimeMayBeCtime(stat) {
+  return process.platform === 'linux' && stat.birthtimeNs === stat.ctimeNs;
+}
+
+async function pinDirectory(target, checked, fsApi) {
+  // Linux libuv can report 0 or fall back to ctime for an unavailable birthtime.
+  // Pin the inode when birthtime is unavailable or can track ctime, which
+  // changes on writes and rename. The open handle prevents inode reuse.
+  if (process.platform !== 'linux' || (checked.birthtimeNs !== 0n && !birthtimeMayBeCtime(checked))) return;
+  const { O_RDONLY, O_DIRECTORY, O_NOFOLLOW } = fs.constants;
+  const handle = await fsApi.open(target, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+  try {
+    const current = await handle.stat({ bigint: true });
+    if (!sameIdentity(checked, current) || checked.ctimeNs !== current.ctimeNs) throw writeError('proof bundle directory changed before it could be pinned');
+    return handle;
+  } catch (cause) {
+    try { await handle.close(); }
+    catch (error) { throw new CleanupError(new AggregateError([cause, error])); }
+    throw cause;
+  }
 }
 
 async function stillClaimed(target, claim, fsApi) {
@@ -186,6 +236,16 @@ async function stillClaimed(target, claim, fsApi) {
 // the move omits ctimeNs because rename may update it.
 async function releaseClaim(target, claim, fsApi, privatePath) {
   if (!await stillClaimed(target, claim, fsApi)) return;
+  const handle = await pinDirectory(target, claim, fsApi).catch((cause) => {
+    if (cause?.code !== 'ENOENT') throw cause;
+    return null;
+  });
+  if (handle === null) return;
+  try { await moveAndReleaseClaim(target, claim, fsApi, privatePath, handle); }
+  finally { await handle?.close(); }
+}
+
+async function moveAndReleaseClaim(target, claim, fsApi, privatePath, handle) {
   try {
     await fsApi.rename(target, privatePath);
   } catch (cause) {
@@ -198,7 +258,7 @@ async function releaseClaim(target, claim, fsApi, privatePath) {
   }
   try {
     const stat = await fsApi.lstat(privatePath, { bigint: true });
-    if (stat.isDirectory() && sameIdentity(claim, stat) && await removeEmptyClaim(privatePath, fsApi)) return;
+    if (stat.isDirectory() && sameIdentity(claim, stat, handle) && await removeEmptyClaim(privatePath, fsApi)) return;
   } catch (cause) {
     if (cause?.code === 'ENOENT') return;
     await putBack(privatePath, target, fsApi);
@@ -221,14 +281,27 @@ async function putBack(privatePath, target, fsApi) {
   catch (cause) { if (cause?.code === 'ENOENT') return; throw cause; }
   if (!stat.isDirectory()) {
     try { await fsApi.link(privatePath, target); }
-    catch (cause) { if (cause?.code === 'EEXIST') return; throw cause; }
-    await removeOwned(privatePath, identity(stat), fsApi, 'release entry', (entry) => fsApi.unlink(entry));
+    catch (cause) {
+      if (cause?.code === 'EEXIST') throw new CleanupError(cause, path.basename(privatePath));
+      throw cause;
+    }
+    // link can update ctime. Use the new link as the identity reference when
+    // birthtime could have changed with it.
+    const linked = birthtimeMayBeCtime(stat) ? await fsApi.lstat(target, { bigint: true }) : stat;
+    if (!sameIdentity(stat, linked) &&
+        !(sameInode(stat, linked) && birthtimeMayBeCtime(linked) && linked.nlink === stat.nlink + 1n)) {
+      throw new CleanupError(undefined, path.basename(privatePath));
+    }
+    await removeOwned(privatePath, identity(linked), fsApi, 'release entry', (entry) => fsApi.unlink(entry));
     return;
   }
   let claim;
   try { claim = await claimDestination(target, fsApi); }
-  catch (cause) { if (cause.cause?.code === 'EEXIST') return; throw cause; }
-  if (!await stillClaimed(target, claim, fsApi)) return;
+  catch (cause) {
+    if (cause.cause?.code === 'EEXIST') throw new CleanupError(cause, path.basename(privatePath));
+    throw cause;
+  }
+  if (!await stillClaimed(target, claim, fsApi)) throw new CleanupError(undefined, path.basename(privatePath));
   try { await fsApi.rename(privatePath, target); }
   catch (cause) {
     if (await stillClaimed(target, claim, fsApi)) await removeEmptyClaim(target, fsApi);
@@ -320,6 +393,14 @@ async function canonicalParent(target, fsApi) {
   }
 }
 
-async function safeLstat(target, fsApi) { try { return await fsApi.lstat(target); } catch (cause) { if (cause?.code === 'ENOENT') throw cause; throw inputError('proof bundle path could not be inspected', cause); } }
+async function safeLstat(target, fsApi, options) { try { return await fsApi.lstat(target, options); } catch (cause) { if (cause?.code === 'ENOENT') throw cause; throw inputError('proof bundle path could not be inspected', cause); } }
 function inputError(message, cause) { const error = new ProofError(message, 'input', 2); if (cause) error.cause = cause; return error; }
 function writeError(message, cause) { const error = new ProofError(message, 'write', 2); if (cause) error.cause = cause; return error; }
+
+class CleanupError extends ProofError {
+  constructor(cause, releaseName) {
+    super(`proof bundle could not be written: cleanup failed${releaseName ? ` (${releaseName})` : ''}`, 'write', 2);
+    this.cause = cause;
+    this.releaseName = releaseName;
+  }
+}

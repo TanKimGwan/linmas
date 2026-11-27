@@ -141,6 +141,30 @@ test('MCP proof create accepts only confined, bounded and sealed scan directorie
     await reject('scan', 'INVALID_PATH', { confirmWrite: false, internalMessage: /workspace_root changed/ });
   });
 
+  for (const replaced of [false, true]) {
+    await t.test(`scan root ${replaced ? 'replaced' : 'removed'} during loader lstat is an invalid path`, async (t) => {
+      const canonical = await fs.realpath(scanRoot);
+      const displaced = `${canonical}-displaced`;
+      const lstat = fs.lstat;
+      let moved = false;
+      t.mock.method(fs, 'lstat', async (target, options) => {
+        if (!moved && target === path.join(canonical, 'scan-manifest.json') && !options?.bigint) {
+          await fs.rename(canonical, displaced);
+          moved = true;
+          if (replaced) await fs.mkdir(canonical);
+        }
+        return lstat(target, options);
+      });
+      t.after(async () => {
+        if (!moved) return;
+        if (replaced) await fs.rmdir(canonical);
+        await fs.rename(displaced, canonical);
+      });
+      await reject('scan', 'INVALID_PATH');
+      assert.equal(moved, true);
+    });
+  }
+
   await t.test('create checks the verify byte limit before publishing', async (t) => {
     const lstat = fs.lstat;
     const canonicalRoot = await fs.realpath(root);
