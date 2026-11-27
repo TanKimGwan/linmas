@@ -13,7 +13,9 @@ import { preflightCapsuleDestination, writeReviewCapsule } from '../src/review/w
 import { validateReviewCapsule } from '../src/review/validate-capsule.mjs';
 import { evaluatePolicy } from '../src/policy/evaluate-policy.mjs';
 import { loadPolicyPack } from '../src/policy/load-pack.mjs';
-import { loadProofEvidence, sha256 } from '../src/proof/load-evidence.mjs';
+import { ProofError } from '../src/proof/errors.mjs';
+import { loadCodexSecurityEvidence } from '../src/proof/load-codex-scan.mjs';
+import { loadCapsuleEvidence, sha256 } from '../src/proof/load-evidence.mjs';
 import { buildDecisionReceipt } from '../src/proof/validate-receipt.mjs';
 import { verifyProofBundle } from '../src/proof/verify-bundle.mjs';
 import { writeProofBundle } from '../src/proof/write-bundle.mjs';
@@ -597,12 +599,25 @@ async function proofVerify(args) {
 async function proofCreate(args, signal) {
   const workspace = await validateWorkspaceRoot(args.workspace_root);
   throwIfAborted(signal);
-  const sourcePath = await resolveExisting(workspace, args.source_path, 'proof source');
+  const sourcePath = resolveRelative(workspace, args.source_path, 'proof source');
+  await assertNoSymlinkComponents(workspace, sourcePath);
   throwIfAborted(signal);
-  await assertBoundedTree(sourcePath, MAX_PROOF_TREE_BYTES, 'proof source');
+  const sourceStat = await assertBoundedTree(sourcePath, MAX_PROOF_TREE_BYTES, 'proof source');
   throwIfAborted(signal);
   const destination = await prepareNewDirectory(workspace, args.bundle_path, 'proof bundle');
   throwIfAborted(signal);
+  let source;
+  if (sourceStat.isDirectory()) {
+    try {
+      source = await awaitWithAbort(signal, () => loadCodexSecurityEvidence(sourcePath));
+    } catch (cause) {
+      if (!(cause instanceof ProofError)) throw cause;
+      throw toolError('contract_violation', `proof source directory must be a valid sealed Codex Security scan: ${cause.message}`, cause, {
+        reasonCode: 'SEALED_CODEX_SCAN_INVALID', field: 'source_path'
+      });
+    }
+    throwIfAborted(signal);
+  }
   if (!args.confirm_write) {
     return {
       status: 'prepared',
@@ -614,7 +629,7 @@ async function proofCreate(args, signal) {
     };
   }
   throwIfAborted(signal);
-  const source = await awaitWithAbort(signal, () => loadProofEvidence(sourcePath));
+  source ??= await awaitWithAbort(signal, () => loadCapsuleEvidence(sourcePath));
   throwIfAborted(signal);
   let receipt;
   try {
@@ -922,13 +937,13 @@ async function assertBoundedTree(target, maxBytes, label, state = { bytes: 0, en
   if (stat.isFile()) {
     state.bytes += stat.size;
     if (state.bytes > maxBytes) throw toolError('input_too_large', `${label} exceeds the bounded size limit`);
-    return state;
+    return stat;
   }
   if (!stat.isDirectory()) throw toolError('invalid_path', `${label} contains a non-regular entry`);
   for (const entry of await fs.readdir(target, { withFileTypes: true })) {
     await assertBoundedTree(path.join(target, entry.name), maxBytes, label, state);
   }
-  return state;
+  return stat;
 }
 
 function resolveRelative(workspace, rawPath, label) {

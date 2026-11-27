@@ -4,8 +4,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
+import { createProviderRegistry } from '../src/providers/registry.mjs';
 import { runReview } from '../src/review/run-review.mjs';
 import { EXIT_CODES, ReviewError } from '../src/review/errors.mjs';
+import { validateReviewCapsule } from '../src/review/validate-capsule.mjs';
 
 const providers = ['claude', 'codex'];
 const providerFailures = [
@@ -109,6 +111,22 @@ for (const provider of providers) {
       );
   });
 }
+
+test('Claude API-key execution writes a valid review capsule', async (t) => {
+  const dir = fs.mkdtempSync(path.join(fixtureDir, 'capsule-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const capsulePath = path.join(dir, 'review.json');
+  const providerRegistry = createProviderRegistry({
+    env: { ANTHROPIC_API_KEY: 'fixture-key', LINMAS_EVAL_MODEL: 'claude-model' },
+    fetchImpl: async () => Response.json({ model: 'claude-model', content: [{ type: 'text', text: validResult }] })
+  });
+
+  const result = await runReview({ ...args('claude'), capsulePath }, { ...dependencies('claude'), providerRegistry });
+  assert.equal(result.exitCode, EXIT_CODES.OK);
+  const { execution } = validateReviewCapsule(JSON.parse(fs.readFileSync(capsulePath, 'utf8')));
+  assert.equal(execution.provider, 'claude');
+  assert.equal(execution.authMode, 'apiKey');
+});
 
 test('fake-only execution does not read or mutate installation manifests', async () => {
   const before = fs.readdirSync(fixtureDir);

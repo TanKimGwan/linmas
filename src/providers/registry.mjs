@@ -54,7 +54,7 @@ export function createProviderRegistry({
           provider: 'claude', transmissionState: 'not-attempted', missingRequirements: configuration.missingRequirements
         });
       }
-      return { ...options, model: options.model ?? env.LINMAS_EVAL_MODEL, authMode: 'api-key', modelVerified: false };
+      return { ...options, model: options.model ?? env.LINMAS_EVAL_MODEL, authMode: 'apiKey', modelVerified: false };
     },
     create({ model } = {}) {
       const resolvedModel = model ?? env.LINMAS_EVAL_MODEL;

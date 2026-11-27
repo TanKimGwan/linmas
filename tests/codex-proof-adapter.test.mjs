@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { createStdioServer, MAX_PROOF_TREE_BYTES } from '../mcp/server.mjs';
 import { loadCodexSecurityEvidence } from '../src/proof/load-codex-scan.mjs';
 import { buildDecisionReceipt } from '../src/proof/validate-receipt.mjs';
 import { runProof } from '../src/proof/run-proof.mjs';
@@ -66,6 +67,66 @@ test('imports a sealed Codex Security scan and verifies the resulting proof bund
     assert.equal(verified.integrity, 'valid');
     assert.equal(verified.source.kind, 'codex-security-scan');
   } finally { await fs.rm(root, { recursive: true, force: true }); }
+});
+
+test('MCP proof create accepts only confined, bounded and sealed scan directories', async (t) => {
+  const parent = await fs.mkdtemp(path.join(os.tmpdir(), 'linmas-mcp-codex-scan-'));
+  t.after(() => fs.rm(parent, { recursive: true, force: true }));
+  const root = path.join(parent, 'workspace');
+  await fs.mkdir(root);
+  const { scanRoot, manifestBytes } = await makeScan(root);
+  await makeScan(parent);
+  const server = createStdioServer();
+  const create = async (sourcePath, bundlePath, confirmWrite = true) => {
+    const response = await server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: {
+      name: 'linmas_proof_create', arguments: {
+        workspace_root: root, source_path: sourcePath, bundle_path: bundlePath, confirm_write: confirmWrite,
+        reviewer: { label: 'Fixture', principal: null },
+        findings: [{ id: 'csf_0123456789abcdef01234567', disposition: 'needs-more-evidence', rationale: 'Fixture.' }],
+        statement: 'Review remains required.'
+      }
+    } });
+    return response.result.structuredContent;
+  };
+
+  assert.equal((await create('scan', 'bundle', false)).status, 'prepared');
+  await assert.rejects(fs.lstat(path.join(root, 'bundle')), { code: 'ENOENT' });
+  const executed = await create('scan', 'bundle');
+  assert.equal(executed.status, 'executed');
+  assert.equal(executed.verification.integrity, 'valid');
+  const verified = await verifyProofBundle(path.join(root, 'bundle'));
+  assert.equal(verified.source.kind, 'codex-security-scan');
+  assert.equal(verified.source.sha256, digest(manifestBytes));
+
+  const dirLinkType = process.platform === 'win32' ? 'junction' : 'dir';
+  await fs.symlink(scanRoot, path.join(root, 'scan-link'), dirLinkType);
+  await fs.symlink(parent, path.join(root, 'outside-link'), dirLinkType);
+  const extraLink = path.join(scanRoot, 'unlisted-link');
+  await fs.symlink(path.join(parent, 'scan'), extraLink, dirLinkType);
+  for (const sourcePath of ['scan-link', 'outside-link/scan', 'scan', '../scan', path.join(parent, 'scan')]) {
+    assert.equal((await create(sourcePath, 'rejected')).error?.code, 'INVALID_PATH', sourcePath);
+  }
+  await fs.unlink(extraLink);
+
+  const extraFile = path.join(scanRoot, 'unlisted-file');
+  await fs.writeFile(extraFile, '');
+  await fs.truncate(extraFile, MAX_PROOF_TREE_BYTES + 1);
+  assert.equal((await create('scan', 'rejected')).error?.code, 'INPUT_TOO_LARGE');
+  await fs.unlink(extraFile);
+
+  const manifestPath = path.join(scanRoot, 'scan-manifest.json');
+  const manifest = JSON.parse(manifestBytes);
+  delete manifest.scan.sealedAt;
+  await fs.writeFile(manifestPath, JSON.stringify(manifest));
+  for (const confirmWrite of [false, true]) {
+    const { error } = await create('scan', 'rejected', confirmWrite);
+    assert.equal(error?.code, 'CONTRACT_VIOLATION');
+    assert.match(error.message, /valid sealed Codex Security scan/);
+  }
+  await fs.writeFile(manifestPath, manifestBytes);
+  await fs.appendFile(path.join(scanRoot, 'findings.json'), '\n');
+  assert.equal((await create('scan', 'rejected')).error?.reasonCode, 'SEALED_CODEX_SCAN_INVALID');
+  await assert.rejects(fs.lstat(path.join(root, 'rejected')), { code: 'ENOENT' });
 });
 
 test('rejects a Codex scan when a listed artifact hash changes', async () => {

@@ -64,10 +64,13 @@ export function toPublicReviewError(error, { transmitting = false } = {}) {
   const code = failureClass ? CODE_BY_CLASS[failureClass] : Object.hasOwn(CODE_BY_TOOL, category) ? CODE_BY_TOOL[category] : 'INTERNAL_ERROR';
   const transmissionState = safeTransmissionState(error?.transmissionState, transmitting, failureClass);
   const stage = safeStage(error?.stage, failureClass, code);
+  const reasonCode = typeof error?.reasonCode === 'string' && /^[A-Z][A-Z0-9_]{2,63}$/.test(error.reasonCode)
+    ? error.reasonCode
+    : defaultReasonCode(failureClass, code);
   const result = {
     schemaVersion: PUBLIC_ERROR_SCHEMA_VERSION,
     code,
-    message: publicMessage(code, stage),
+    message: publicMessage(code, stage, reasonCode),
     stage,
     retryable: typeof error?.retryable === 'boolean' ? error.retryable : defaultRetryable(failureClass, code),
     transmissionState,
@@ -75,9 +78,6 @@ export function toPublicReviewError(error, { transmitting = false } = {}) {
     providerResponseReceived: error?.providerResponseReceived ?? ['response-received', 'normalized', 'capsule-written'].includes(transmissionState),
     capsuleWritten: error?.capsuleWritten ?? transmissionState === 'capsule-written'
   };
-  const reasonCode = typeof error?.reasonCode === 'string' && /^[A-Z][A-Z0-9_]{2,63}$/.test(error.reasonCode)
-    ? error.reasonCode
-    : defaultReasonCode(failureClass, code);
   if (reasonCode) result.reasonCode = reasonCode;
   if (typeof error?.provider === 'string' && error.provider) result.provider = error.provider;
   if (Number.isInteger(error?.httpStatus) && error.httpStatus >= 400 && error.httpStatus <= 599) result.httpStatus = error.httpStatus;
@@ -89,7 +89,8 @@ export function toPublicReviewError(error, { transmitting = false } = {}) {
   return result;
 }
 
-function publicMessage(code, stage) {
+function publicMessage(code, stage, reasonCode) {
+  if (code === 'CONTRACT_VIOLATION' && reasonCode === 'SEALED_CODEX_SCAN_INVALID') return 'The proof source directory must be a valid sealed Codex Security scan.';
   if (code === 'CONTRACT_VIOLATION' && stage === 'capsule-write') return 'The review capsule could not be built, validated, or written.';
   return Object.freeze({
     TOOL_UNSUPPORTED: 'The requested Linmas tool is not supported.',
