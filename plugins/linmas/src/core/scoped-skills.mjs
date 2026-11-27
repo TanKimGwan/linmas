@@ -3,7 +3,7 @@ import { terminalSafe, terminalSafeLines } from './terminal-text.mjs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { assertInsideRoot } from './fs-utils.mjs';
-import { createScopedManifest, validateScopedManifest } from './manifest.mjs';
+import { createScopedManifest, readScopedManifest, validateScopedManifest } from './manifest.mjs';
 import { assertSafeDestructiveFilesystem, openSafeMutationAnchors, removeSafeLeaf } from './uninstall-skills.mjs';
 import { matchesSkillIdentifier } from './skill-catalog.mjs';
 import { LINMAS_VERSION } from './version.mjs';
@@ -19,7 +19,7 @@ function sameNode(left, right) {
   return Boolean(left && right && left.dev === right.dev && left.ino === right.ino);
 }
 
-function digestDirectory(directory) {
+export function digestDirectory(directory) {
   const hash = createHash('sha256');
   function walk(current, prefix = '') {
     for (const name of fs.readdirSync(current).sort()) {
@@ -529,6 +529,24 @@ function acquireScopeLock(scopeRoot) {
     throw cause;
   } finally { anchor.close(); }
   return () => removeSafeLeaf(agentsRoot, path.join(agentsRoot, lockName), identity);
+}
+
+export function updateScopedManifest(scopeRoot, scope, update) {
+  assertSafeDestructiveFilesystem();
+  const releaseLock = acquireScopeLock(scopeRoot);
+  const rootPath = path.join(scopeRoot, '.agents');
+  try {
+    return runAnchored({ rootPath, parentPath: rootPath }, (anchor) => {
+      const fileName = 'linmas-manifest.json';
+      const manifest = readScopedManifest(path.join(anchor.parentPath, fileName), scope);
+      return update(manifest, (next) => {
+        validateScopedManifest(next, scope);
+        writeSnapshotAt(anchor, fileName, `${JSON.stringify(next, null, 2)}\n`);
+      }, anchor);
+    });
+  } finally {
+    releaseLock();
+  }
 }
 
 function ensurePlanDirectories(plan) {

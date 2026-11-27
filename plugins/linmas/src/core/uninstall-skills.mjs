@@ -130,7 +130,7 @@ function descriptorPath(fd) {
   throw new Error('Stable directory handles are unavailable; refusing destructive uninstall');
 }
 
-function openDirectoryNoFollow(targetPath) {
+export function openDirectoryNoFollow(targetPath) {
   if (fs.constants.O_DIRECTORY === undefined || fs.constants.O_NOFOLLOW === undefined) {
     throw new Error('Stable directory handles are unavailable; refusing destructive uninstall');
   }

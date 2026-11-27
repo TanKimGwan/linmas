@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
+import { MCP_RUNTIME_ENTRIES } from '../src/core/mcp-runtime.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const REPOSITORY_ROOT = path.resolve(SCRIPT_DIR, '..');
@@ -295,11 +296,13 @@ async function createStagingOutput(parentPath, manifestText, mcpManifestText) {
     await fs.mkdir(path.join(stagingPath, '.codex-plugin'));
     await fs.mkdir(path.join(stagingPath, 'skills'));
     await fs.writeFile(path.join(stagingPath, '.codex-plugin', 'plugin.json'), manifestText, 'utf8');
-    await fs.copyFile(PACKAGE_SOURCE, path.join(stagingPath, 'package.json'), fs.constants.COPYFILE_EXCL);
+    for (const entry of MCP_RUNTIME_ENTRIES) {
+      const source = path.join(REPOSITORY_ROOT, entry);
+      const destination = path.join(stagingPath, entry);
+      if (entry === 'package.json') await fs.copyFile(source, destination, fs.constants.COPYFILE_EXCL);
+      else await copySourceTree(source, destination);
+    }
     await fs.writeFile(path.join(stagingPath, '.mcp.json'), mcpManifestText, 'utf8');
-    await copySourceTree(MCP_SOURCE, path.join(stagingPath, 'mcp'));
-    await copySourceTree(RUNTIME_SOURCE, path.join(stagingPath, 'src'));
-    await copySourceTree(POLICIES_SOURCE, path.join(stagingPath, 'policies'));
     await copySourceTree(BRAND_ASSETS_SOURCE, path.join(stagingPath, 'assets'));
 
     for (const skillName of EXPECTED_SKILLS) {

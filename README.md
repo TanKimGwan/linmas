@@ -41,7 +41,7 @@ npm install --global linmas@0.9.3
 linmas --version
 ```
 
-Node.js 24 or newer is required. See also [managed skill installation](#install-managed-skills) and the [0.9.0 plugin upgrade guidance](https://github.com/TanKimGwan/linmas/blob/main/releases/0.9.0.md). Skill installation does not register MCP or configure provider credentials. Human review remains required; this release was verified offline and does not establish live provider or production runtime behavior.
+Node.js 24 or newer is required. The installer offers Claude Code MCP registration when you select Claude Code. Codex MCP is installed through the marketplace path. Human review remains required. See [managed skill installation](#install-managed-skills) and the [0.9.0 plugin upgrade guidance](https://github.com/TanKimGwan/linmas/blob/main/releases/0.9.0.md).
 
 ## Try it in 60 seconds
 
@@ -113,7 +113,7 @@ Version 0.9.3 keeps the integration boundaries of 0.9.2, which added scoped mana
 | AI agent or surface | Status | Supported integration |
 | --- | --- | --- |
 | Codex | **Primary / native** | Git marketplace plugin, eleven skills, seven native MCP tools, managed skill directory, and provider-backed review. |
-| Claude Code | **Managed installation adapter** | Managed installation of eleven skills. Claude API provider-backed review is a separate integration; it does not verify Claude Code runtime behavior. |
+| Claude Code | **Managed installation adapter** | Managed installation of eleven skills with optional MCP registration through the Claude Code CLI. Claude API provider-backed review is a separate integration. Claude Code form elicitation remains unverified. |
 | [Hermes Agent](https://hermes-agent.nousresearch.com/docs/) | **Partial / format-level only** | Linmas `SKILL.md` content is a candidate for Hermes manual loading. Actual Linmas execution, MCP registration, and safety enforcement are UNKNOWN until separately tested. |
 | Gemini CLI and other coding agents | **Portable / manual** | The Markdown skill instructions can be imported or adapted where the agent supports equivalent instructions. Linmas does not yet provide a Gemini-specific installer, provider adapter, or MCP registration. |
 
@@ -377,7 +377,11 @@ node bin/linmas.mjs uninstall --skill linmas-secure-code-reviewer --agent claude
 node bin/linmas.mjs uninstall --skill linmas-secure-code-reviewer --agent claude --scope project --project /path/to/project --yes
 ```
 
-Local edits and files without a valid Linmas ownership record are preserved. `--yes` does not approve replacing modified or unmanaged content; use the interactive preview and backup confirmation. The managed installer writes skill files and its own manifest only. It does not install or register the Codex MCP plugin, provider credentials, hooks, or repository policy. Skills that require `linmas_review_decide` need the Linmas MCP plugin for that interactive tool; skill files alone do not provide the MCP server.
+Local edits and files without a valid Linmas ownership record are preserved. Replacing modified or unmanaged skills requires interactive backup confirmation. Install the Codex MCP plugin through its marketplace. See [Native MCP plugin](#native-mcp-plugin).
+
+For Claude Code, the installer previews the `linmas` stdio server and offers to register it with `claude mcp add-json`. Linmas maps global scope to Claude's `user` scope and project scope to `project`. Setup copies the runtime to `.agents/linmas-mcp` under the selected home or project and registers its absolute `mcp/server.mjs` path. To refresh an existing managed copy, uninstall and reinstall. Project registration writes a machine-specific absolute path to the project's `.mcp.json`. Claude Code may ask you to approve it when you open the project.
+
+Use `--no-mcp` for a skills-only install. `--yes` confirms the scoped preview, including MCP. `--dry-run` only previews the changes. If `claude` is missing, the skill install succeeds and prints a manual registration command for the managed copy. An entry you register manually remains yours to remove. Linmas preserves existing foreign entries and cleans up its own registration and managed runtime when you uninstall the last managed Claude skill in that scope. Use `linmas doctor --scope project|global` to verify the recorded entry.
 
 The older unscoped install/uninstall path and its version 1 host manifests remain available. For a global Claude migration, the legacy command and managed installer target the same `$CLAUDE_CONFIG_DIR/skills/<skill>` path (default `$HOME/.claude/skills/<skill>`). Archive and verify the legacy directory and manifest, remove the v1 entry, then install the managed global copy; running legacy uninstall after the scoped install can delete the replacement. For a Claude Code legacy install, create and verify an archive on a POSIX system:
 
@@ -507,7 +511,7 @@ When a reviewer has produced findings, `linmas_review_decide` requests an explic
 
 If no findings are actionable, A is omitted. If the host cannot show an MCP form, Linmas returns the same choices as a structured chat fallback and does not choose one automatically. Every result carries `reviewInteraction.elicitationConfirmed`: `true` only when a person accepted the MCP form and selected a disposition, `false` when the form was declined or cancelled and for the text fallback, where the tool caller (possibly the agent) supplies the decision and Linmas cannot confirm a human entered it. A generic “lanjutkan” is not sufficient disposition. The gate uses the MCP protocol's client-side [form elicitation](https://modelcontextprotocol.io/specification/2025-11-25/client/elicitation); host permission modes remain separate controls.
 
-Codex and Claude Code must have the Linmas MCP server registered for the form to appear. A Full Access or `--dangerously-skip-permissions` mode controls command permission prompts; it does not grant a Linmas review disposition. If the active host suppresses or lacks MCP elicitation, the structured chat fallback remains mandatory.
+The form requires a registered Linmas MCP server and host support for form elicitation. Claude Code registration is verified on Linux with Node.js 24+. Claude Code form display remains unverified. Full Access and `--dangerously-skip-permissions` control command permission prompts. If the active host suppresses or lacks MCP elicitation, the structured chat fallback remains mandatory.
 
 ## Command reference
 

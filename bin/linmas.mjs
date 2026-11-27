@@ -17,6 +17,7 @@ import { runReview } from '../src/review/run-review.mjs';
 import { ReviewError } from '../src/review/errors.mjs';
 import { createProviderRegistry } from '../src/providers/registry.mjs';
 import { createHostRegistry } from '../src/hosts/registry.mjs';
+import { claudeMcpStatus, claudeMcpTarget, installClaudeMcp, manualClaudeMcpCommand, uninstallClaudeMcp } from '../src/hosts/claude-mcp.mjs';
 import { LINMAS_VERSION } from '../src/core/version.mjs';
 import { USAGE_TEXT } from '../src/cli/usage.mjs';
 import { terminalSafe, terminalSafeLines } from '../src/core/terminal-text.mjs';
@@ -88,6 +89,61 @@ function formatScopedFailure(error) {
 
 function quoteShellArgument(value) {
   return `'${String(value).replaceAll("'", "'\\''")}'`;
+}
+
+function mcpTarget(scope, root, dependencies) {
+  const env = dependencies.env ?? process.env;
+  const homedir = path.resolve(dependencies.homedir ?? os.homedir());
+  return claudeMcpTarget({ scope, root, env, homedir });
+}
+
+function previewClaudeMcp(io, target, action) {
+  const { command, args } = target.server;
+  io.stdout.write(`${terminalSafe(`Claude Code MCP (${action}): linmas, scope ${target.cliScope}, command ${command}, args ${JSON.stringify(args)}`)}\n`);
+}
+
+async function finishClaudeMcpInstall(args, io, dependencies, target) {
+  if (!target) return;
+  if (!args.assumeYes && ((!isInteractive(io) && !io.allowPipedPrompts)
+    || !await promptForScopedConfirmation(io, 'Register the previewed Linmas MCP server with Claude Code?'))) return;
+  try {
+    const status = installClaudeMcp(target, rootDir, dependencies.claudeRunner, (manifest) => stillHasClaudeSkills(target, manifest));
+    switch (status) {
+      case 'registered': io.stdout.write('Claude Code MCP registered.\n'); break;
+      case 'already-registered': io.stdout.write('Claude Code MCP is already registered by Linmas.\n'); break;
+      case 'foreign': io.stderr.write('Claude Code MCP registration skipped. The existing linmas entry is not owned by this install.\n'); break;
+      case 'foreign-runtime-retained': io.stderr.write('Claude Code MCP registration skipped. Preserved the foreign linmas entry and the managed runtime.\n'); break;
+      case 'configuration-mismatch': io.stderr.write('Claude Code MCP registration skipped. The manifest refers to another configuration or runtime location.\n'); break;
+      case 'no-skills': io.stderr.write('Claude Code MCP registration skipped because no managed Claude skills remain in this scope.\n'); break;
+      case 'missing-cli':
+        io.stderr.write('Claude Code MCP was not registered because the claude binary was not found. The managed runtime is available. Run this after installing Claude Code or adding it to PATH:\n');
+        io.stderr.write(`${terminalSafe(manualClaudeMcpCommand(target, quoteShellArgument))}\n`);
+        break;
+      case 'registration-failed': io.stderr.write('Claude Code MCP was not registered. The managed runtime is recorded in the manifest. Retry the install to try registration again.\n'); break;
+    }
+  } catch (error) {
+    io.stderr.write(`${terminalSafe(`Could not complete Claude Code MCP setup: ${error.message}`)}\n`);
+  }
+}
+
+function stillHasClaudeSkills(target, manifest, legacySkills) {
+  if (manifest.skills.some((skill) => skill.attachments.some((entry) => entry.host === 'claude'))) return true;
+  if (legacySkills !== undefined) return legacySkills;
+  // Scoped and legacy global installs share one Claude user registration.
+  return target.scope === 'global' && readManifest(path.join(target.env.CLAUDE_CONFIG_DIR || path.join(target.homedir, '.claude'), 'linmas-manifest.json'), 'claude').skills.length > 0;
+}
+
+function finishClaudeMcpUninstall(io, dependencies, target, record) {
+  if (!record) return;
+  try {
+    const status = uninstallClaudeMcp(target, record, dependencies.claudeRunner, (manifest) => stillHasClaudeSkills(target, manifest));
+    if (status === 'removed') io.stdout.write('Claude Code MCP cleanup completed.\n');
+    if (status === 'foreign') io.stderr.write('Claude Code MCP cleanup skipped. Preserved the foreign linmas entry and the runtime.\n');
+    if (status === 'configuration-mismatch') io.stderr.write('Claude Code MCP cleanup skipped. The manifest record or target location changed.\n');
+    if (status === 'removal-failed') io.stderr.write('Claude Code MCP is still registered. The managed runtime and manifest record were retained. Retry with uninstall --all using the same Claude scope.\n');
+  } catch (error) {
+    io.stderr.write(`${terminalSafe(`Could not complete Claude Code MCP cleanup: ${error.message}`)}\n`);
+  }
 }
 
 function writeScopedNextSteps(io, plan) {
@@ -175,10 +231,13 @@ async function runScopedInstall(args, io, dependencies) {
   const manifestPath = path.join(root, '.agents', 'linmas-manifest.json');
   const manifest = readScopedManifest(manifestPath, scope, LINMAS_VERSION);
   let plan = planScopedInstall({ skills: selectedSkills, agents, targets, scope, scopeRoot: root, manifest, method, dryRun: args.dryRun });
+  const mcp = agents.includes('claude') && !args.noMcp ? mcpTarget(scope, root, dependencies) : null;
   io.stdout.write(formatScopedInstallPreview(plan));
+  if (mcp) previewClaudeMcp(io, mcp, 'register if available');
   if (args.dryRun) return 0;
   if (plan.noOp) {
     io.stdout.write('Installation already matches the selected skills and targets.\n');
+    await finishClaudeMcpInstall(args, io, dependencies, mcp);
     return 0;
   }
   if (!isInteractive(io) && !args.assumeYes) throw new Error('Non-interactive install requires --yes after a complete preview.');
@@ -203,6 +262,7 @@ async function runScopedInstall(args, io, dependencies) {
     io.stdout.write(result.status === 'NO_OP' ? 'Installation already matches the selected skills and targets.\n' : 'Install completed.\n');
     for (const backupPath of result.retainedBackups ?? []) io.stdout.write(`Backup retained at: ${terminalSafe(backupPath)}\n`);
     for (const warning of result.cleanupWarnings) io.stderr.write(`Warning: cleanup retained at ${terminalSafe(warning.path)}: ${terminalSafe(warning.message)}\n`);
+    await finishClaudeMcpInstall(args, io, dependencies, mcp);
     writeScopedNextSteps(io, plan);
     return 0;
   } catch (error) {
@@ -218,6 +278,7 @@ async function runScopedInstall(args, io, dependencies) {
       io.stdout.write('Install completed using copy.\n');
       for (const backupPath of result.retainedBackups ?? []) io.stdout.write(`Backup retained at: ${terminalSafe(backupPath)}\n`);
       for (const warning of result.cleanupWarnings) io.stderr.write(`Warning: cleanup retained at ${terminalSafe(warning.path)}: ${terminalSafe(warning.message)}\n`);
+      await finishClaudeMcpInstall(args, io, dependencies, mcp);
       writeScopedNextSteps(io, plan);
       return 0;
     }
@@ -243,18 +304,23 @@ async function runScopedUninstall(args, io, dependencies) {
   const manifest = readScopedManifest(manifestPath, scope, LINMAS_VERSION);
   const skillNames = args.skillNames?.length ? args.skillNames : args.skillName ? [args.skillName] : [];
   const plan = planScopedUninstall({ manifest, targets, scope, scopeRoot: root, skillNames, agents, uninstallAll: args.installAll });
+  const mcp = mcpTarget(scope, root, dependencies);
+  const record = agents.some((agent) => ['claude', 'claude-code'].includes(agent)) && manifest.claudeMcp
+    && !stillHasClaudeSkills(mcp, plan.nextManifest) ? manifest.claudeMcp : null;
   io.stdout.write(formatScopedUninstallPreview(plan));
+  if (record) previewClaudeMcp(io, { ...mcp, server: record.server }, 'remove if owned');
   if (args.dryRun) return 0;
-  if (plan.noOp) {
+  if (plan.noOp && !record) {
     io.stdout.write('No managed files needed removal.\n');
     return 0;
   }
   if (!isInteractive(io) && !args.assumeYes) throw new Error('Non-interactive uninstall requires --yes after a complete preview.');
-  if (!args.assumeYes) await requireScopedConfirmation(io, 'Remove the previewed managed attachments?', 'Uninstall cancelled; files were preserved.');
+  if (!args.assumeYes) await requireScopedConfirmation(io, record ? 'Remove the previewed attachments and managed Claude Code MCP?' : 'Remove the previewed managed attachments?', 'Uninstall cancelled; files were preserved.');
   const result = applyScopedUninstallPlan(plan);
   io.stdout.write(result.status === 'NO_OP' ? 'No managed files needed removal.\n' : 'Uninstall completed.\n');
   for (const backupPath of result.retainedBackups ?? []) io.stdout.write(`Backup retained at: ${terminalSafe(backupPath)}\n`);
   for (const warning of result.cleanupWarnings ?? []) io.stderr.write(`Warning: backup retained at ${terminalSafe(warning.path)}: ${terminalSafe(warning.message)}\n`);
+  finishClaudeMcpUninstall(io, dependencies, mcp, record);
   return 0;
 }
 
@@ -268,6 +334,7 @@ function runScopedDoctor(args, io, dependencies) {
     ? [path.join(root, '.claude', 'skills'), path.join(root, '.codex', 'skills')]
     : [path.join(env.CLAUDE_CONFIG_DIR || path.join(homedir, '.claude'), 'skills'), path.join(env.CODEX_HOME || path.join(homedir, '.codex'), 'skills')];
   io.stdout.write(formatScopedDoctorReport({ manifest, targets, scope, scopeRoot: root, legacyRoots }));
+  io.stdout.write(`- claude MCP: ${claudeMcpStatus(mcpTarget(scope, root, dependencies), manifest.claudeMcp)}\n`);
   return 0;
 }
 
@@ -342,6 +409,14 @@ export async function run(argv, io = process, dependencies = {}) {
 
     if (args.command === 'doctor') {
       io.stdout.write(formatDoctorReport(detections, manifests, new Set(), manifestErrors));
+      for (const [scope, root] of [['global', homedir], ['project', path.resolve(dependencies.cwd ?? process.cwd())]]) {
+        try {
+          const { claudeMcp } = readScopedManifest(path.join(root, '.agents', 'linmas-manifest.json'), scope);
+          if (claudeMcp) io.stdout.write(`- claude MCP (${scope}): ${claudeMcpStatus(mcpTarget(scope, root, dependencies), claudeMcp)}\n`);
+        } catch {
+          io.stdout.write(`- claude MCP (${scope}): could not check scoped manifest\n`);
+        }
+      }
       return manifestErrors.length > 0 ? 1 : 0;
     }
 
@@ -419,6 +494,9 @@ export async function run(argv, io = process, dependencies = {}) {
       });
 
       io.stdout.write(formatInstallPreview(plan));
+      const mcp = selectedTargets.some((target) => target.host === 'claude') && !args.noMcp
+        ? mcpTarget('global', homedir, dependencies) : null;
+      if (mcp) previewClaudeMcp(io, mcp, 'register if available');
       if (args.dryRun) return 0;
 
       const hasManagedConflicts = plan.some((item) => item.existingState === 'managed');
@@ -444,6 +522,7 @@ export async function run(argv, io = process, dependencies = {}) {
       const manifestPathByHost = new Map(detections.map((item) => [item.host, item.manifestPath]));
       applyInstallPlan(plan, manifestMap, manifestPathByHost);
       io.stdout.write(formatInstallSummary(plan));
+      await finishClaudeMcpInstall(args, io, dependencies, mcp);
       return 0;
     } catch (e) {
       io.stderr.write(args.managedInstall ? formatScopedFailure(e) : `Error: ${terminalSafe(e.message)}\n`);
@@ -467,6 +546,15 @@ export async function run(argv, io = process, dependencies = {}) {
       const plan = fullPlan.filter((item) => selectedHosts.includes(item.host));
 
       io.stdout.write(formatUninstallPreview(plan));
+      const mcp = mcpTarget('global', homedir, dependencies);
+      let record;
+      if (selectedHosts.includes('claude')) {
+        const scoped = readScopedManifest(path.join(homedir, '.agents', 'linmas-manifest.json'), 'global');
+        const legacySkills = manifests.find((manifest) => manifest.host === 'claude').skills;
+        const remainingLegacy = legacySkills.some((skill) => !plan.some((item) => item.host === 'claude' && item.skillName === skill.name));
+        if (scoped.claudeMcp && !stillHasClaudeSkills(mcp, scoped, remainingLegacy)) record = scoped.claudeMcp;
+      }
+      if (record) previewClaudeMcp(io, { ...mcp, server: record.server }, 'remove if owned');
       if (args.dryRun) return 0;
 
       const confirm = await promptForUninstallConfirmation(io);
@@ -478,6 +566,7 @@ export async function run(argv, io = process, dependencies = {}) {
       const manifestPathByHost = new Map(detections.map((item) => [item.host, item.manifestPath]));
       applyUninstallPlan(plan, manifestMap, manifestPathByHost);
       io.stdout.write('Uninstall completed.\n');
+      finishClaudeMcpUninstall(io, dependencies, mcp, record);
       return 0;
     } catch (e) {
       io.stderr.write(args.managedUninstall ? formatScopedFailure(e) : `Error: ${terminalSafe(e.message)}\n`);

@@ -9,6 +9,7 @@ const COMMAND_OPTIONS = {
     skill: { type: 'string', multiple: true },
     all: { type: 'boolean' },
     'dry-run': { type: 'boolean' },
+    'no-mcp': { type: 'boolean' },
     agent: { type: 'string', multiple: true, short: 'a' },
     scope: { type: 'string' },
     global: { type: 'boolean', short: 'g' },
@@ -157,6 +158,7 @@ export function parseArgv(argv) {
     scope: 'scope',
     global: 'globalScope',
     copy: 'copyMode',
+    'no-mcp': 'noMcp',
     method: 'method',
     project: 'projectPath'
   };
