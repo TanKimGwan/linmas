@@ -34,10 +34,12 @@ export async function writeProofBundle(destination, source, receipt, { fsApi = f
   let committed = false;
   let failure;
   async function releaseLock() {
-    try { await lock.close(); }
-    finally {
-      lock = null;
-      await removeOwned(lockPath, lockIdentity, fsApi, 'lock', (target) => fsApi.unlink(target));
+    try {
+      const owned = lockIdentity ?? identity(await lock.stat({ bigint: true }));
+      await removeOwned(lockPath, owned, fsApi, 'lock', (target) => fsApi.unlink(target), lock);
+    } finally {
+      try { await lock.close(); }
+      finally { lock = null; }
     }
   }
 
@@ -149,8 +151,7 @@ export async function writeProofBundle(destination, source, receipt, { fsApi = f
 
 async function removeOwned(target, owned, fsApi, label, remove, pinned) {
   try {
-    // An exclusively created lock or still-empty stage can be removed without
-    // an identity if the operation neither follows links nor recurses.
+    // Without an identity, staging cleanup uses only a non-recursive rmdir.
     if (owned && !sameIdentity(owned, await fsApi.lstat(target, { bigint: true }), pinned)) {
       throw writeError(`proof bundle ${label} changed before cleanup`);
     }
@@ -198,25 +199,23 @@ function birthtimeMayBeCtime(stat) {
   return process.platform === 'linux' && stat.birthtimeNs === stat.ctimeNs;
 }
 
-async function pinDirectory(target, checked, fsApi, onOpenError) {
+async function pinDirectory(target, checked, fsApi, onPinError) {
   // Linux libuv can report 0 or fall back to ctime for an unavailable birthtime.
   // Pin the inode when birthtime is unavailable or can track ctime, which
   // changes on writes and rename. The open handle prevents inode reuse.
   if (process.platform !== 'linux' || (checked.birthtimeNs !== 0n && !birthtimeMayBeCtime(checked))) return;
   const { O_RDONLY, O_DIRECTORY, O_NOFOLLOW } = fs.constants;
   let handle;
-  try { handle = await fsApi.open(target, O_RDONLY | O_DIRECTORY | O_NOFOLLOW); }
-  catch (cause) {
-    if (!onOpenError) throw cause;
-    return onOpenError(cause);
-  }
+  let current;
   try {
-    const current = await handle.stat({ bigint: true });
+    handle = await fsApi.open(target, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    current = await handle.stat({ bigint: true });
     if (!sameIdentity(checked, current) || checked.ctimeNs !== current.ctimeNs) throw writeError('proof bundle directory changed before it could be pinned');
     return handle;
   } catch (cause) {
-    try { await handle.close(); }
+    try { await handle?.close(); }
     catch (error) { throw new CleanupError(new AggregateError([cause, error])); }
+    if (!current && onPinError) return onPinError(cause);
     throw cause;
   }
 }
@@ -252,8 +251,18 @@ async function releaseClaim(target, claim, fsApi, privatePath) {
     return null;
   });
   if (handle === null) return;
+  let moveError;
   try { await moveAndReleaseClaim(target, claim, fsApi, privatePath, handle); }
-  finally { await handle?.close(); }
+  catch (cause) { moveError = cause; throw cause; }
+  finally {
+    try { await handle?.close(); }
+    catch (cause) {
+      if (moveError instanceof CleanupError && moveError.releaseName) {
+        throw new CleanupError(new AggregateError([moveError, cause]), moveError.releaseName);
+      }
+      throw cause;
+    }
+  }
 }
 
 async function moveAndReleaseClaim(target, claim, fsApi, privatePath, handle) {

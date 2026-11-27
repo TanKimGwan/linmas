@@ -118,7 +118,10 @@ test('MCP proof create accepts only confined, bounded and sealed scan directorie
       assert.match(error.message, /valid sealed Codex Security scan/);
       assert.doesNotMatch(JSON.stringify(result), /sealedAt|hash mismatch/i);
     }
-    if (internalMessage) assert.match(internalError.message, internalMessage);
+    if (internalMessage) {
+      assert.ok(internalError instanceof Error);
+      assert.match(internalError.message, internalMessage);
+    }
   };
 
   const workspaceEntries = (await fs.readdir(root)).sort();
@@ -141,23 +144,28 @@ test('MCP proof create accepts only confined, bounded and sealed scan directorie
     await reject('scan', 'INVALID_PATH', { confirmWrite: false, internalMessage: /workspace_root changed/ });
   });
 
-  for (const replaced of [false, true]) {
-    await t.test(`scan root ${replaced ? 'replaced' : 'removed'} during loader lstat is an invalid path`, async (t) => {
+  for (const replacement of ['none', 'directory', 'file']) {
+    await t.test(`scan root ${replacement === 'none' ? 'removed' : `replaced by a ${replacement}`} during loader lstat is an invalid path`, async (t) => {
       const canonical = await fs.realpath(scanRoot);
       const displaced = `${canonical}-displaced`;
+      const loaderTarget = replacement === 'file' ? canonical : path.join(canonical, 'scan-manifest.json');
       const lstat = fs.lstat;
+      let rootInspections = 0;
       let moved = false;
       t.mock.method(fs, 'lstat', async (target, options) => {
-        if (!moved && target === path.join(canonical, 'scan-manifest.json') && !options?.bigint) {
+        // The first plain lstat of the root checks for symlinks before taking the snapshot.
+        if (!moved && target === loaderTarget && !options?.bigint && (replacement !== 'file' || ++rootInspections === 2)) {
           await fs.rename(canonical, displaced);
           moved = true;
-          if (replaced) await fs.mkdir(canonical);
+          if (replacement === 'directory') await fs.mkdir(canonical);
+          if (replacement === 'file') await fs.writeFile(canonical, 'replacement');
         }
         return lstat(target, options);
       });
       t.after(async () => {
         if (!moved) return;
-        if (replaced) await fs.rmdir(canonical);
+        if (replacement === 'directory') await fs.rmdir(canonical);
+        if (replacement === 'file') await fs.unlink(canonical);
         await fs.rename(displaced, canonical);
       });
       await reject('scan', 'INVALID_PATH');

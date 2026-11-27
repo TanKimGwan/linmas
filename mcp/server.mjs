@@ -637,7 +637,10 @@ async function proofCreate(args, signal, settleWrite) {
     }
   } catch (cause) {
     if (cause instanceof ProofError && cause.cause?.toolCode) throw cause.cause;
-    if (directory && cause instanceof ProofError) throw invalidSealedScan(cause);
+    if (directory && cause instanceof ProofError) {
+      await assertCheckedProofPath(sourcePath, sourceStat, 'proof source');
+      throw invalidSealedScan(cause);
+    }
     throw cause;
   }
   const now = new Date();
