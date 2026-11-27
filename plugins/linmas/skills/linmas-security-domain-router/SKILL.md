@@ -38,6 +38,8 @@ Default response shape:
 3. Alternate skill if scope changes
 4. Missing inputs to ask for next
 
+When domain, target, and goal are all unknown from the request, make no skill recommendation; state that no recommendation can be made yet and ask only the clarifying questions. Do not guess a specialist.
+
 ## Routing heuristics
 
 - Route directly when the user clearly names one domain and one objective.

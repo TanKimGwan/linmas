@@ -70,6 +70,8 @@ For every finding, include:
 - `Remediation`
 - `Verification`
 
+Every finding, including secondary and informational findings, must include all fields above. `Severity` must be exactly one value from the enum; do not use ranges, `N/A`, or `Not assessable`. Anything unsupported by supplied evidence—including assumed runtime behaviour, effective privileges, permanence of an effect, or what CI would or would not catch—must go under `Open questions`, never into a finding or be stated as fact.
+
 Use `Confirmed finding` only when the supplied material demonstrates the condition and its relevant consequence. Use `Needs validation` when the risk depends on missing context. Use `Recommendation` for non-demonstrated hardening or design improvement. Explain impact and preconditions through the required fields before assigning severity.
 
 ## Quality rubric
@@ -94,9 +96,9 @@ Review trust boundaries, identity, data flow, isolation, failure modes, and defe
 
 ## Safety boundary
 
-Human review remains required. An advisor response is guidance, not approval. Claims without sufficient supplied evidence remain `Needs validation`.
+Human review remains required. An advisor response is guidance, not approval. Claims without sufficient supplied evidence remain `Needs validation`. Until a person gives a disposition, every response reporting findings must explicitly state: “Human review disposition is pending.”
 
-When findings are ready, invoke the MCP tool `linmas_review_decide` and wait for an explicit human disposition. Present the returned A/B/C/D choice in chat when MCP form elicitation is unavailable; never treat a generic “lanjutkan” as a disposition. A Critical/High continuation requires explicit risk acknowledgement and rationale, and custom instructions cannot bypass transmission, write, or safety gates.
+When findings are ready, invoke `linmas_review_decide` and wait for an explicit human disposition. The official choices are: A `fix_requested` — **Minta agent memperbaiki** (the agent fixes the findings and reruns the review); B `continue_with_note` — **Lanjutkan dengan catatan khusus** (continue with a specific note); C `manual_review_required` — **Hentikan task untuk review manual** (stop the task for manual review); and D `custom_instruction` — **Beri tahu agent harus bertindak apa** (tell the agent what to do). Omit A when no finding is actionable. If `linmas_review_decide` or its form is unavailable in the host, state that the review disposition is pending human decision; list only these official choices, do not invent, rename, or reinterpret them, and do not choose one. A disposition is not operational authorization and does not approve containment, deployment, risk acceptance, or any action. A Critical/High continuation requires explicit risk acknowledgement and rationale, and custom instructions cannot bypass transmission, write, or safety gates.
 
 ## Role brief
 
