@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { run } from '../bin/linmas.mjs';
 import { validateScopedManifest } from '../src/core/manifest.mjs';
@@ -13,11 +13,11 @@ const SKILL = 'linmas-secure-code-reviewer';
 const POSIX = { skip: process.platform === 'win32' };
 const ABSENT = { status: 1, stdout: '', stderr: 'No MCP server named "linmas". Run `claude mcp add` to add one.\n' };
 
-function fixture(t, scope = 'project', { customConfig = false, runner, useSpawn = false } = {}) {
+function fixture(t, scope = 'project', { customConfig = false, homeProject = false, runner, useSpawn = false } = {}) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'linmas-claude-mcp-'));
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   const homedir = path.join(base, 'home');
-  const cwd = path.join(base, "project's directory");
+  const cwd = homeProject ? homedir : path.join(base, "project's directory");
   const env = customConfig ? { CLAUDE_CONFIG_DIR: path.join(base, 'config') } : {};
   env.PATH = path.join(base, 'bin');
   fs.mkdirSync(env.PATH);
@@ -31,7 +31,7 @@ function fixture(t, scope = 'project', { customConfig = false, runner, useSpawn 
   const serverPath = path.join(runtime, 'mcp', 'server.mjs');
   const manifestPath = path.join(root, '.agents', 'linmas-manifest.json');
   fs.mkdirSync(homedir);
-  fs.mkdirSync(cwd);
+  if (!homeProject) fs.mkdirSync(cwd);
   const calls = [];
   const payloads = [];
   const readConfig = () => fs.existsSync(configPath) ? JSON.parse(fs.readFileSync(configPath, 'utf8')) : { mcpServers: {} };
@@ -151,28 +151,110 @@ test('Claude MCP opt-out and declined confirmation both install only skills', PO
   assert.equal(fs.existsSync(data.runtime), false);
 });
 
-test('missing Claude binary keeps the runtime and asks to rerun install', POSIX, async (t) => {
-  const data = fixture(t);
+for (const [label, selection, binary] of [
+  ['one skill', ['--skill', 'secure-code-reviewer'], 'synthetic host executable marker\n'],
+  ['all skills', ['--all'], 'synthetic host executable marker\n'],
+  ['a missing interpreter', ['--skill', 'secure-code-reviewer'], '#!/nonexistent/linmas-claude-interpreter\n']
+]) {
+  test(`a non-runnable Claude CLI allows skills-only install and uninstall for ${label}`, POSIX, (t) => {
+    const data = fixture(t, 'global', { customConfig: true, useSpawn: true });
+    const env = { ...data.env, HOME: data.homedir, CODEX_HOME: path.join(data.base, 'codex') };
+    fs.mkdirSync(env.CLAUDE_CONFIG_DIR);
+    fs.mkdirSync(env.CODEX_HOME);
+    fs.writeFileSync(data.binaryPath, binary, { mode: 0o700 });
+    const log = path.join(data.base, 'cli-output');
+    const cli = (action, ...options) => {
+      const fd = fs.openSync(log, 'w');
+      let result;
+      try {
+        result = spawnSync(process.execPath, [path.resolve(import.meta.dirname, '../bin/linmas.mjs'),
+          action, ...selection, '--agent', 'claude', '--agent', 'codex', '--scope', 'global', ...options, '--yes'],
+        { cwd: data.root, env, stdio: ['ignore', fd, fd], timeout: 15000 });
+      } finally { fs.closeSync(fd); }
+      const output = fs.readFileSync(log, 'utf8');
+      assert.ifError(result.error);
+      assert.equal(result.status, 0, output);
+      return output;
+    };
+    const output = cli('install', '--method', 'copy');
+    assert.match(output, /could not be executed/);
+    assert.match(output, /MCP was not registered.*Rerun linmas install/);
+    assert.doesNotMatch(output, /mcp add-json/);
+    assert.deepEqual(data.manifest().skills[0].attachments.map(({ host }) => host).sort(), ['claude', 'codex']);
+    assert.equal(data.manifest().claudeMcp, undefined);
+    assert.ok(fs.readdirSync(path.dirname(data.runtime)).every((name) => name !== 'linmas-mcp' && !name.startsWith('.linmas-mcp-')));
+    assert.equal(fs.existsSync(data.configPath), false);
+    cli('uninstall');
+    assert.deepEqual(data.manifest().skills, []);
+    assert.equal(data.manifest().claudeMcp, undefined);
+  });
+}
+
+test('missing Claude binary installs skills without copying or recording an MCP runtime', POSIX, async (t) => {
+  const data = fixture(t, 'global');
   fs.unlinkSync(data.binaryPath);
   const { code, stderr } = await data.install('--yes');
   assert.equal(code, 0);
-  assert.match(stderr, /MCP setup skipped because the claude binary was not found/);
+  assert.match(stderr, /claude binary.*was not found/);
   assert.match(stderr, /Rerun linmas install after installing Claude Code/);
   assert.equal(data.manifest().skills.length, 1);
-  assert.equal(data.manifest().claudeMcp.registered, false);
-  assert.equal(fs.existsSync(data.serverPath), true);
-  assert.match((await data.doctor()).stdout, /claude MCP: missing/);
+  assert.equal(data.manifest().claudeMcp, undefined);
+  assert.ok(fs.readdirSync(path.dirname(data.runtime)).every((name) => name !== 'linmas-mcp' && !name.startsWith('.linmas-mcp-')));
+  assert.equal((await data.uninstall('--yes')).code, 0);
+  assert.deepEqual(data.calls, []);
+});
+
+test('a missing Claude binary preserves a previously registered runtime and record', POSIX, async (t) => {
+  const data = fixture(t, 'global');
+  assert.equal((await data.install('--yes')).code, 0);
+  const record = data.manifest().claudeMcp;
+  assert.equal(record.registered, true);
+  fs.unlinkSync(data.binaryPath);
+  assert.equal((await data.install('--yes')).code, 0);
   const uninstall = await data.uninstall('--yes');
   assert.equal(uninstall.code, 1);
-  assert.match(uninstall.stderr, /could not verify.*claude binary was not found/);
-  assert.deepEqual(data.calls, []);
-  assert.equal(fs.existsSync(data.runtime), true);
-  assert.equal(data.manifest().claudeMcp.registered, false);
-  fs.writeFileSync(data.binaryPath, '#!/bin/sh\nexit 99\n', { mode: 0o700 });
-  assert.equal((await data.uninstall('--yes')).code, 0);
-  assert.deepEqual(data.calls, ['get']);
-  assert.equal(fs.existsSync(data.runtime), false);
+  assert.match(uninstall.stderr, /MCP is still registered/);
+  assert.deepEqual(data.calls, ['add-json']);
+  assert.deepEqual(data.readConfig().mcpServers.linmas, record.server);
+  assert.deepEqual(data.manifest().claudeMcp, record);
+  assert.equal(fs.existsSync(data.serverPath), true);
 });
+
+for (const code of ['ENOEXEC', 'EACCES']) {
+  test(`an unlaunchable claude (${code}) leaves no first-time MCP state but keeps a registered record`, POSIX, async (t) => {
+    let fail = true;
+    let data;
+    data = fixture(t, 'project', { runner(action, json) {
+      if (fail) return { status: null, error: { code } };
+      data.writeConfig({ linmas: JSON.parse(json) });
+      return { status: 0 };
+    } });
+    const agents = path.dirname(data.runtime);
+    const leftovers = () => fs.readdirSync(agents).filter((name) => name === 'linmas-mcp' || name.startsWith('.linmas-mcp-'));
+    const first = await data.install('--yes');
+    assert.equal(first.code, 0, first.stderr);
+    assert.match(first.stderr, /could not be executed, so Claude Code MCP was not registered/);
+    assert.equal(data.manifest().claudeMcp, undefined);
+    assert.deepEqual(leftovers(), []);
+    fail = false;
+    assert.equal((await data.install('--yes')).code, 0);
+    const record = data.manifest().claudeMcp;
+    assert.equal(record.registered, true);
+    data.writeConfig({});
+    fail = true;
+    const retained = await data.install('--yes');
+    assert.equal(retained.code, 1);
+    assert.match(retained.stderr, /could not verify registration/);
+    assert.deepEqual(data.manifest().claudeMcp, { ...record, registered: false, verificationPending: true });
+    assert.equal(fs.existsSync(data.serverPath), true);
+    for (const name of leftovers()) fs.rmSync(path.join(agents, name), { recursive: true });
+    const stale = await data.install('--yes');
+    assert.equal(stale.code, 0, stale.stderr);
+    assert.equal(data.manifest().claudeMcp, undefined);
+    assert.deepEqual(leftovers(), []);
+    assert.deepEqual(data.calls, ['add-json', 'add-json', 'add-json', 'add-json']);
+  });
+}
 
 test('preserves a foreign linmas entry at install and uninstall', POSIX, async (t) => {
   const data = fixture(t);
@@ -185,6 +267,7 @@ test('preserves a foreign linmas entry at install and uninstall', POSIX, async (
   assert.equal(data.manifest().skills.length, 1);
   assert.equal(data.manifest().claudeMcp, undefined);
   assert.equal(fs.existsSync(data.runtime), false);
+  assert.equal((await data.install('--no-mcp', '--yes')).code, 0);
   await data.uninstall('--yes');
   assert.deepEqual(data.readConfig().mcpServers, { linmas });
   assert.deepEqual(data.calls, []);
@@ -238,7 +321,7 @@ test('a signaled registration stays pending and a disappearing executable is an 
   assert.equal(data.manifest().claudeMcp.verificationPending, true);
   const missing = await data.install('--yes');
   assert.equal(missing.code, 0);
-  assert.match(missing.stderr, /claude binary was not found/);
+  assert.match(missing.stderr, /claude binary.*was not found/);
   assert.equal(data.manifest().claudeMcp.verificationPending, true);
 });
 
@@ -329,7 +412,7 @@ test('relative and empty PATH entries never run a project-local claude', POSIX, 
     else data.env.PATH = value;
     const result = await data.install('--yes');
     assert.equal(result.code, 0);
-    assert.match(result.stderr, /claude binary was not found/);
+    assert.match(result.stderr, /claude binary.*was not found/);
   }
   assert.equal(fs.existsSync(path.join(data.root, 'claude-was-run')), false);
 });
@@ -410,7 +493,7 @@ for (const state of ['modified', 'replaced']) {
     const recovered = await data.install('--yes');
     assert.equal(recovered.code, 0, recovered.stderr);
     assert.deepEqual(data.manifest().skills, originalSkills);
-    assert.deepEqual(data.calls, ['add-json', 'get', 'add-json']);
+    assert.deepEqual(data.calls, ['add-json', 'add-json']);
     assert.equal(fs.existsSync(path.join(backup, storage, 'runtime', 'mcp', 'server.mjs')), true);
     if (state === 'modified') fs.appendFileSync(data.serverPath, '\n// another fixture modification\n');
     else {
@@ -422,7 +505,7 @@ for (const state of ['modified', 'replaced']) {
     const uninstall = await data.uninstall('--yes');
     assert.equal(uninstall.code, 1);
     assert.match(uninstall.stderr, /backup location.*Then rerun your original linmas install/);
-    assert.deepEqual(data.calls, ['add-json', 'get', 'add-json']);
+    assert.deepEqual(data.calls, ['add-json', 'add-json']);
     assert.deepEqual(data.readConfig().mcpServers.linmas, recoveredRecord.server);
     assert.deepEqual(data.manifest().claudeMcp, recoveredRecord);
     if (state === 'modified') assert.match(fs.readFileSync(data.serverPath, 'utf8'), /another fixture modification/);
@@ -513,7 +596,7 @@ test('migrates the original directory-based runtime with MCP-only recovery', POS
   assert.equal(retry.code, 0, retry.stderr);
   assert.equal(fs.lstatSync(data.runtime).isSymbolicLink(), true);
   assert.deepEqual(data.manifest().skills, manifest.skills);
-  assert.deepEqual(data.calls, ['add-json', 'get', 'add-json']);
+  assert.deepEqual(data.calls, ['add-json', 'add-json']);
   assert.equal((await data.uninstall('--yes')).code, 0);
 });
 
@@ -790,10 +873,57 @@ test('checks effective configuration if alternate user config remains after an o
   assert.deepEqual(data.calls, ['add-json', 'remove', 'get']);
 });
 
+test('conflicting user configs block install, doctor confirmation and removal', POSIX, async (t) => {
+  const data = fixture(t, 'global', { customConfig: true });
+  assert.equal((await data.install('--yes')).code, 0);
+  const record = data.manifest().claudeMcp;
+  const alternate = path.join(data.homedir, '.config.json');
+  const foreign = JSON.stringify({ mcpServers: { linmas: { command: 'other' } } });
+  fs.writeFileSync(alternate, foreign);
+  const install = await data.install('--yes');
+  const doctor = await data.doctor();
+  const uninstall = await data.uninstall('--yes');
+  assert.deepEqual(data.calls, ['add-json']);
+  assert.equal(install.code, 1);
+  assert.ok(install.stderr.includes(alternate));
+  assert.equal(doctor.code, 0);
+  assert.ok(doctor.stdout.includes(alternate));
+  assert.doesNotMatch(doctor.stdout, /claude MCP: present/);
+  assert.equal(uninstall.code, 1);
+  assert.ok(uninstall.stderr.includes(alternate));
+  assert.deepEqual(data.readConfig().mcpServers.linmas, record.server);
+  assert.equal(fs.readFileSync(alternate, 'utf8'), foreign);
+  assert.deepEqual(data.manifest().claudeMcp, record);
+  assert.equal(fs.existsSync(data.serverPath), true);
+});
+
+for (const missingFile of [false, true]) {
+  test(`project uninstall accepts ${missingFile ? 'a missing .mcp.json' : 'an empty mcpServers'} with a user namesake`, POSIX, async (t) => {
+    let data;
+    data = fixture(t, 'project', { runner(action, json) {
+      if (action === 'get') return { status: 0, stdout: 'linmas: (user scope)', stderr: '' };
+      assert.equal(action, 'add-json');
+      data.writeConfig({ linmas: JSON.parse(json) });
+      return { status: 0 };
+    } });
+    assert.equal((await data.install('--yes')).code, 0);
+    if (missingFile) fs.unlinkSync(data.configPath);
+    else data.writeConfig({});
+    const uninstall = await data.uninstall('--yes');
+    assert.equal(uninstall.code, 0, uninstall.stderr);
+    assert.deepEqual(data.calls, ['add-json']);
+    assert.equal(data.manifest().claudeMcp, undefined);
+    assert.equal(fs.existsSync(data.runtime), false);
+  });
+}
+
 test('requires an explicit absence result from a spawned CLI before removing a legacy runtime', POSIX, async (t) => {
-  const data = fixture(t, 'project', { useSpawn: true });
-  fs.unlinkSync(data.binaryPath);
-  await data.install('--yes');
+  const data = fixture(t, 'global', { useSpawn: true });
+  fs.writeFileSync(data.binaryPath, '#!/bin/sh\nexit 127\n', { mode: 0o700 });
+  const install = await data.install('--yes');
+  assert.equal(install.code, 1);
+  assert.match(install.stderr, /MCP was not registered. The runtime and record were retained/);
+  assert.equal(data.manifest().claudeMcp.registered, false);
   fs.writeFileSync(data.binaryPath, '#!/bin/sh\nexit 1\n', { mode: 0o700 });
   const first = await data.uninstall('--yes');
   assert.equal(first.code, 1);
@@ -803,6 +933,29 @@ test('requires an explicit absence result from a spawned CLI before removing a l
   fs.writeFileSync(data.binaryPath, `#!/bin/sh\n[ "$*" = 'mcp get linmas' ] || exit 98\n[ -f probe-cwd ] || exit 97\nprintf '%s\\n' '${expected}' >&2\nexit 1\n`);
   const retry = await data.uninstall('--yes');
   assert.equal(retry.code, 0, retry.stderr);
+  assert.equal(data.manifest().claudeMcp, undefined);
+});
+
+test('user absence rejects a listed linmas or nonempty stdout and accepts the approval notice', POSIX, async (t) => {
+  let result = { ...ABSENT, stderr: 'No MCP server named "linmas". Configured servers: other, linmas\n' };
+  const data = fixture(t, 'global', { runner(action) {
+    if (action === 'get') return result;
+    assert.equal(action, 'add-json');
+    return { status: 0 };
+  } });
+  assert.equal((await data.install('--yes')).code, 1);
+  const record = data.manifest().claudeMcp;
+  assert.equal((await data.uninstall('--yes')).code, 1);
+  assert.deepEqual(data.manifest().claudeMcp, record);
+  assert.equal(fs.existsSync(data.serverPath), true);
+  result = { ...ABSENT, stdout: '\n' };
+  assert.equal((await data.uninstall('--yes')).code, 1);
+  assert.deepEqual(data.manifest().claudeMcp, record);
+  result = { ...ABSENT, stderr: 'No MCP server named "linmas". Did you mean "linma"? Run `claude mcp list` to see all.\n'
+    + '(.mcp.json servers are awaiting approval — run `claude` in this directory to review them.)\n' };
+  const retry = await data.uninstall('--yes');
+  assert.equal(retry.code, 0, retry.stderr);
+  assert.deepEqual(data.calls, ['add-json', 'get', 'get', 'get']);
   assert.equal(data.manifest().claudeMcp, undefined);
 });
 
@@ -825,6 +978,23 @@ test('retries legacy global cleanup with the printed scoped command', POSIX, asy
   assert.equal(data.manifest().claudeMcp, undefined);
 });
 
+test('legacy cleanup prints a scoped retry when an alternate config still has linmas', POSIX, async (t) => {
+  const data = fixture(t, 'global');
+  fs.mkdirSync(path.join(data.homedir, '.claude', 'skills'), { recursive: true });
+  assert.equal((await data.cli(['install', SKILL], ['yes', 'yes'])).code, 0);
+  const alternate = path.join(data.homedir, '.config.json');
+  fs.renameSync(data.configPath, alternate);
+  const failed = await data.cli(['uninstall', SKILL], ['yes']);
+  assert.equal(failed.code, 1);
+  assert.match(failed.stderr, /still has a linmas entry/);
+  assert.match(failed.stderr, /linmas uninstall --skill .* --agent claude --scope global --yes/);
+  assert.deepEqual(data.calls, ['add-json']);
+  assert.equal(fs.existsSync(data.serverPath), true);
+  fs.unlinkSync(alternate);
+  const retry = await data.cli(['uninstall', '--skill', SKILL, '--agent', 'claude', '--scope', 'global', '--yes']);
+  assert.equal(retry.code, 0, retry.stderr);
+});
+
 test('retains the uninstall record during filesystem cleanup and retries leftovers', POSIX, async (t) => {
   const data = fixture(t);
   await data.install('--yes');
@@ -845,7 +1015,7 @@ test('retains the uninstall record during filesystem cleanup and retries leftove
   assert.deepEqual(data.readConfig().mcpServers, {});
   injected.mock.restore();
   assert.equal((await uninstall()).code, 0);
-  assert.deepEqual(data.calls, ['add-json', 'remove', 'get']);
+  assert.deepEqual(data.calls, ['add-json', 'remove']);
   assert.equal(data.manifest().claudeMcp, undefined);
 });
 
@@ -870,7 +1040,13 @@ test('rechecks storage identity after moving it aside for rmdir', POSIX, async (
 });
 
 test('a moved project recovers after backing up MCP paths and removing its old entry', POSIX, async (t) => {
-  const data = fixture(t);
+  let data;
+  data = fixture(t, 'project', { runner(action, json) {
+    if (action === 'get') return { status: 0, stdout: 'linmas: (user scope)', stderr: '' };
+    assert.equal(action, 'add-json');
+    data.writeConfig({ linmas: JSON.parse(json) });
+    return { status: 0 };
+  } });
   await data.install('--yes');
   const manifest = data.manifest();
   const original = path.join(data.base, 'original-checkout');
@@ -894,6 +1070,7 @@ test('a moved project recovers after backing up MCP paths and removing its old e
   data.writeConfig({});
   const recovered = await data.install('--yes');
   assert.equal(recovered.code, 0, recovered.stderr);
+  assert.deepEqual(data.calls, ['add-json', 'add-json']);
   assert.deepEqual(data.manifest().skills, manifest.skills);
   assert.equal(data.readConfig().mcpServers.linmas.args[0], data.serverPath);
   assert.deepEqual(JSON.parse(fs.readFileSync(recordedConfig, 'utf8')).mcpServers.linmas, record.server);
@@ -967,6 +1144,51 @@ test('legacy doctor from home skips the project manifest', POSIX, async (t) => {
   assert.equal(doctor.code, 0, doctor.stderr);
   assert.match(doctor.stdout, /claude MCP \(global\): present, runtime present/);
   assert.doesNotMatch(doctor.stdout, /claude MCP \(project\)/);
+});
+
+test('legacy doctor uses the recorded project scope when cwd resolves to home', POSIX, async (t) => {
+  const data = fixture(t, 'project', { homeProject: true });
+  assert.equal((await data.install('--yes')).code, 0);
+  const alias = path.join(data.base, 'alias');
+  fs.symlinkSync(data.homedir, alias, 'dir');
+  for (const cwd of [data.homedir, alias]) {
+    data.dependencies.cwd = cwd;
+    const doctor = await data.cli(['doctor']);
+    assert.equal(doctor.code, 0, doctor.stderr);
+    assert.match(doctor.stdout, /claude MCP \(project\): present, runtime present/);
+    assert.doesNotMatch(doctor.stdout, /claude MCP \(global\)/);
+  }
+});
+
+test('doctor reports a staging scan failure on one line and still reports skills', POSIX, async (t) => {
+  const data = fixture(t);
+  assert.equal((await data.install('--yes')).code, 0);
+  const readdir = fs.readdirSync;
+  t.mock.method(fs, 'readdirSync', (location, ...args) => {
+    if (fs.realpathSync(location) === path.dirname(data.runtime)) throw new Error('injected scan failure\nsecond line');
+    return readdir(location, ...args);
+  });
+  const doctor = await data.doctor();
+  assert.equal(doctor.code, 0, doctor.stderr);
+  assert.match(doctor.stdout, new RegExp(SKILL));
+  assert.equal(doctor.stdout.split('\n').filter((line) => /scan.*injected scan failure.*second line/i.test(line)).length, 1);
+});
+
+test('documented source commands preview and install into a separate project', POSIX, async (t) => {
+  const data = fixture(t);
+  data.dependencies.cwd = path.resolve(import.meta.dirname, '..');
+  for (const file of ['README.md', 'USAGE.md', 'PANDUAN-PENGGUNAAN.md']) {
+    const doc = fs.readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
+    const commands = doc.match(/^node bin\/linmas\.mjs install --skill .* --scope project .* --(?:dry-run|yes)$/gm);
+    assert.equal(commands?.length, 2, file);
+    for (const [index, command] of commands.entries()) {
+      assert.match(command, /--project \/path\/to\/project/, file);
+      const result = await data.cli(command.split(' ').slice(2).map((arg) => arg === '/path/to/project' ? data.root : arg));
+      assert.equal(result.code, 0, `${file}: ${result.stderr}`);
+      assert.match(result.stdout, index === 0 ? /scope project/ : /MCP (?:registered|is already registered)/);
+    }
+  }
+  assert.deepEqual(data.calls, ['add-json']);
 });
 
 test('an MCP preview change is nonzero but loss of the last managed skill is a no-op', POSIX, async (t) => {

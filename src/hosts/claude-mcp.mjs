@@ -3,6 +3,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { resolveThroughSymlinks } from '../core/fs-utils.mjs';
 import { MCP_RUNTIME_DIRECTORY, MCP_RUNTIME_ENTRIES } from '../core/mcp-runtime.mjs';
 import { digestDirectory, updateScopedManifest } from '../core/scoped-skills.mjs';
 import { openDirectoryNoFollow, openSafeMutationAnchors, removeSafeLeaf } from '../core/uninstall-skills.mjs';
@@ -116,6 +117,8 @@ export function claudeMcpStatus(target, record, sourceRoot) {
   } catch {
     configuration = 'could not verify configuration';
   }
+  try { checkAlternateUserConfigs(target); }
+  catch (error) { configuration = error.message; }
   let runtime;
   try {
     const managedRoot = path.dirname(target.runtimeRoot);
@@ -319,7 +322,7 @@ function copyRuntime(sourceRoot, target, anchor, source, previous, saveRecord, w
   let published;
   let saved = false;
   try {
-    // ponytail: Node cannot return an fd from mkdtemp. Preserve unrecorded staging on failure.
+    // ponytail: Bind staging identity at the first descriptor open after creation. Use an atomic create-and-open if Node exposes one.
     const created = lstatMaybe(staging);
     stage = openDirectoryNoFollow(staging);
     const identity = stage.identity;
@@ -401,7 +404,24 @@ function findClaude(target) {
   return null;
 }
 
+function isShebanglessText(binary) {
+  let fd;
+  try {
+    fd = fs.openSync(binary, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+    if (!fs.fstatSync(fd).isFile()) return false;
+    const prefix = Buffer.alloc(256);
+    const text = prefix.toString('latin1', 0, fs.readSync(fd, prefix));
+    return !text.startsWith('#!') && /^[\t\r\n\x20-\x7e]*$/.test(text);
+  } catch { return false; }
+  finally { if (fd !== undefined) fs.closeSync(fd); }
+}
+
 function invoke(target, cli, args, runner = spawnSync, capture = false) {
+  // ponytail: Guard plain ASCII launchers on Linux, where execvp can pass ENOEXEC to a shell.
+  // Use a direct exec API that reports errno when Node offers one.
+  if (process.platform === 'linux' && runner === spawnSync && isShebanglessText(cli.binary)) {
+    return { status: null, error: { code: 'ENOEXEC' } };
+  }
   return runner(cli.binary, ['mcp', ...args], {
     cwd: target.root,
     env: { ...target.env, HOME: target.homedir, PATH: cli.searchPath, PWD: target.root },
@@ -410,29 +430,37 @@ function invoke(target, cli, args, runner = spawnSync, capture = false) {
   });
 }
 
-function confirmsAbsence(target, cli, runner) {
+function confirmsUserAbsence(target, cli, runner) {
   if (!cli) return false;
-  for (const location of alternateUserConfigs(target)) {
-    let entry;
-    try { entry = readEntry(location); }
-    catch { throw new Error(`Could not verify possible Claude user configuration at ${location}. The runtime and record were retained.`); }
-    if (entry.exists) {
-      throw new Error(`A possible Claude user configuration at ${location} still has a linmas entry. The runtime and record were retained. If the entry is yours, remove it in that configuration and retry.`);
-    }
-  }
+  checkAlternateUserConfigs(target);
   try {
     // Claude has no --scope for get. Its effective lookup also covers other namesakes in this cwd.
     const result = invoke(target, cli, ['get', NAME], runner, true);
-    const absent = /^No MCP server named "linmas"\. (?:Run `claude mcp add` to add one\.|Configured servers: [^\r\n]+|Did you mean "[^"\r\n]+"\? Run `claude mcp list` to see all\.|\.mcp\.json servers are awaiting approval — run `claude` in this directory to review them\.)$/u;
     return result.status === 1 && !result.error && !result.signal && result.stdout === ''
-      && absent.test(result.stderr?.trimEnd()) && !readEntry(target.configPath).exists;
+      && reportsUserAbsence(result.stderr) && !readEntry(target.configPath).exists;
   } catch { return false; }
 }
 
-function alternateUserConfigs(target) {
-  if (target.scope !== 'global') return [];
-  const dirs = new Set([path.dirname(target.configPath), target.homedir, path.join(target.homedir, '.claude')]);
-  const configs = [];
+function reportsUserAbsence(stderr) {
+  const prefix = 'No MCP server named "linmas". ';
+  const approval = '.mcp.json servers are awaiting approval — run `claude` in this directory to review them.';
+  const [line, ...tail] = (stderr ?? '').trimEnd().split(/\r?\n/);
+  const notice = tail.join('\n').trim();
+  if (!line.startsWith(prefix) || (notice && notice !== approval && notice !== `(${approval})`)) return false;
+  const suffix = ` (${approval})`;
+  const reason = line.endsWith(suffix) ? line.slice(prefix.length, -suffix.length) : line.slice(prefix.length);
+  const listed = /^Configured servers: (.+?)(?: \(and [1-9]\d* more — run `claude mcp list` to see all\))?$/u.exec(reason);
+  if (listed) return !listed[1].split(',').some((name) => name.trim() === NAME);
+  return reason === approval || reason === 'Run `claude mcp add` to add one.'
+    || /^Did you mean "[^"\r\n]+"\? Run `claude mcp list` to see all\.$/u.test(reason);
+}
+
+function checkAlternateUserConfigs(target) {
+  if (target.scope !== 'global') return false;
+  const primaryDir = resolveThroughSymlinks(path.dirname(target.configPath));
+  const dirs = new Set([primaryDir, resolveThroughSymlinks(target.homedir), resolveThroughSymlinks(path.join(target.homedir, '.claude'))]);
+  const primary = path.join(primaryDir, path.basename(target.configPath));
+  let hasAlternate = false;
   for (const dir of dirs) {
     let names;
     try { names = fs.readdirSync(dir); }
@@ -441,13 +469,19 @@ function alternateUserConfigs(target) {
       throw new Error(`Could not check possible Claude user configurations under ${dir}. The runtime and record were retained.`);
     }
     for (const name of names) {
-      if (name === '.config.json' || /^\.claude.*\.json$/.test(name)) {
-        const location = path.join(dir, name);
-        if (location !== target.configPath) configs.push(location);
+      if (name !== '.config.json' && !/^\.claude.*\.json$/.test(name)) continue;
+      const location = path.join(dir, name);
+      if (location === primary) continue;
+      hasAlternate = true;
+      let entry;
+      try { entry = readEntry(location); }
+      catch { throw new Error(`Could not verify possible Claude user configuration at ${location}. The runtime and record were retained.`); }
+      if (entry.exists) {
+        throw new Error(`A possible Claude user configuration at ${location} still has a linmas entry. The runtime and record were retained. If the entry is yours, remove it in that configuration and retry.`);
       }
     }
   }
-  return configs;
+  return hasAlternate;
 }
 
 function cliArguments(target, server) {
@@ -472,6 +506,14 @@ function checkRuntime(target, record, action) {
   }
 }
 
+function removeManagedRuntime(target, record, anchor) {
+  const descriptor = activeRuntime(record, anchor);
+  const runtime = checkRuntime(target, record, () => managedRuntime(target, descriptor, anchor));
+  const managedRoot = path.dirname(target.runtimeRoot);
+  if (runtime?.storage) removeStorage(managedRoot, path.join(managedRoot, descriptor.storage), runtime.storage, runtime.identity);
+  if (runtime?.published) removeSafeLeaf(managedRoot, target.runtimeRoot, runtime.published);
+}
+
 export function installClaudeMcp(target, sourceRoot, preview, runner, hasClaudeSkills, warn) {
   return updateScopedManifest(target.root, target.scope, (manifest, save, anchor) => {
     if (!hasClaudeSkills(manifest)) return 'no-skills';
@@ -482,15 +524,19 @@ export function installClaudeMcp(target, sourceRoot, preview, runner, hasClaudeS
       || Boolean(record && belongsToTarget(record, target) && isStale(record.runtime, preview.source)) !== preview.refresh) return 'preview-changed';
 
     const before = readEntry(target.configPath);
+    checkAlternateUserConfigs(target);
+    const cli = findClaude(target);
     const mismatch = record && !belongsToTarget(record, target);
     if (record) {
       const paths = [MCP_RUNTIME_DIRECTORY, ...storagePaths(target, record).map((location) => path.basename(location))];
       const removed = paths.every((name) => !lstatMaybe(path.join(anchor.parentPath, name)));
       if (removed && !before.exists) {
-        const cli = findClaude(target);
-        const original = originalConfigTarget(target, record);
-        if (confirmsAbsence(target, cli, runner)
-          && (!original || (!readEntry(original.configPath).exists && confirmsAbsence(original, cli, runner)))) record = undefined;
+        if (target.scope === 'project') record = undefined;
+        else {
+          const original = originalConfigTarget(target, record);
+          if (confirmsUserAbsence(target, cli, runner)
+            && (!original || (!readEntry(original.configPath).exists && confirmsUserAbsence(original, cli, runner)))) record = undefined;
+        }
       }
       if (mismatch && record) {
         throw new Error(`Claude Code MCP configuration or runtime path changed. ${claudeMcpRecovery(target, record)}`);
@@ -500,6 +546,8 @@ export function installClaudeMcp(target, sourceRoot, preview, runner, hasClaudeS
       throw new Error(`MCP runtime destination already exists: ${target.runtimeRoot}. ${claudeMcpRecovery(target)}`);
     }
     if (before.exists && (!record || !isDeepStrictEqual(before.server, server))) return record ? 'foreign-runtime-retained' : 'foreign';
+    if (!cli && !before.exists && !record?.registered && !record?.verificationPending) return 'missing-cli';
+    const createdRecord = !record;
     const saveRecord = (next) => {
       const updated = { server, registered: false, ...next };
       save({ ...manifest, claudeMcp: updated });
@@ -528,16 +576,17 @@ export function installClaudeMcp(target, sourceRoot, preview, runner, hasClaudeS
     }
 
     const current = readEntry(target.configPath);
+    checkAlternateUserConfigs(target);
     if (current.exists) {
       if (!isDeepStrictEqual(current.server, server)) return 'foreign-runtime-retained';
       markRegistered();
       return preview.refresh ? 'refreshed' : 'already-registered';
     }
-    const cli = findClaude(target);
     if (!cli) {
       if (record.registered) saveRecord({ ...record, registered: false });
       return 'missing-cli';
     }
+    const wasRegistered = record.registered;
     const wasPending = record.verificationPending;
     if (!wasPending) saveRecord({ ...record, registered: false, verificationPending: true });
     anchor.assertCurrent();
@@ -548,16 +597,28 @@ export function installClaudeMcp(target, sourceRoot, preview, runner, hasClaudeS
       after = readEntry(target.configPath);
     }
     catch { return 'verification-failed'; }
+    checkAlternateUserConfigs(target);
     if (isDeepStrictEqual(after.server, server)) {
       markRegistered();
       return 'registered';
     }
     if (after.exists) return 'foreign-runtime-retained';
-    if (result.error?.code === 'ENOENT' && wasPending) return 'missing-cli';
-    if (wasPending || result.status === 0 || result.signal || (result.error && result.error.code !== 'ENOENT')) return 'verification-failed';
+    const errorCode = result.error?.code;
+    const failedToStart = result.status == null && !result.signal && ['ENOENT', 'ENOEXEC', 'EACCES'].includes(errorCode);
+    const missingCli = failedToStart && (errorCode === 'ENOENT' || (!wasRegistered && !wasPending));
+    if (missingCli && wasPending) return 'missing-cli';
+    if (wasPending || result.status === 0 || result.signal || (result.error && !missingCli)) return 'verification-failed';
+    if (missingCli && createdRecord) {
+      // Nothing was launched, so drop the runtime and record this run created.
+      removeManagedRuntime(target, record, anchor);
+      const next = { ...manifest };
+      delete next.claudeMcp;
+      save(next);
+      return 'missing-cli';
+    }
     const { verificationPending, ...failed } = record;
     saveRecord(failed);
-    return result.error?.code === 'ENOENT' ? 'missing-cli' : 'registration-failed';
+    return missingCli ? 'missing-cli' : 'registration-failed';
   });
 }
 
@@ -574,6 +635,7 @@ export function uninstallClaudeMcp(target, expected, runner, hasClaudeSkills, wa
     const inspect = () => checkRuntime(target, record, () => managedRuntime(target, activeRuntime(record, anchor), anchor));
     inspect();
     const cli = findClaude(target);
+    checkAlternateUserConfigs(target);
     // ponytail: Claude removes by name. Use conditional removal if Claude exposes it.
     const before = readEntry(target.configPath);
     if (before.exists) {
@@ -585,22 +647,18 @@ export function uninstallClaudeMcp(target, expected, runner, hasClaudeSkills, wa
       catch { return 'removal-interrupted'; }
       const after = readEntry(target.configPath);
       if (after.exists) return isDeepStrictEqual(after.server, record.server) ? 'removal-failed' : 'foreign';
-      if (result.status !== 0 || result.error || result.signal || alternateUserConfigs(target).length) {
-        if (!confirmsAbsence(target, cli, runner)) return 'verification-failed';
-      }
-    } else {
+      if (target.scope === 'global' && (checkAlternateUserConfigs(target) || result.status !== 0 || result.error || result.signal)
+        && !confirmsUserAbsence(target, cli, runner)) return 'verification-failed';
+    } else if (target.scope === 'global') {
       if (!cli) return 'absence-missing-cli';
-      if (!confirmsAbsence(target, cli, runner)) return 'verification-failed';
+      if (!confirmsUserAbsence(target, cli, runner)) return 'verification-failed';
     }
 
     checkRuntime(target, record, () => reconcileRuntime(target, record, anchor, (next) => {
       save({ ...manifest, claudeMcp: next });
       record = next;
     }, warn));
-    const runtime = inspect();
-    const managedRoot = path.dirname(target.runtimeRoot);
-    if (runtime?.storage) removeStorage(managedRoot, path.join(managedRoot, activeRuntime(record, anchor).storage), runtime.storage, runtime.identity);
-    if (runtime?.published) removeSafeLeaf(managedRoot, target.runtimeRoot, runtime.published);
+    removeManagedRuntime(target, record, anchor);
     const next = { ...manifest };
     delete next.claudeMcp;
     save(next);
