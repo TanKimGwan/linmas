@@ -10,10 +10,7 @@ export async function loadCodexSecurityEvidence(scanPath, { fsApi = fs } = {}) {
   const root = path.resolve(scanPath);
   const rootStat = await safeLstat(root, fsApi, 'Codex scan root');
   if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) throw inputError('Codex scan source must be a regular directory');
-  const manifestBytes = await readJsonFile(root, 'scan-manifest.json', fsApi).catch((cause) => {
-    if (cause instanceof ProofError && cause.cause?.code === 'ENOENT') throw contractError('scan-manifest.json is required', cause);
-    throw cause;
-  });
+  const manifestBytes = await readJsonFile(root, 'scan-manifest.json', fsApi);
   const manifest = parseJson(manifestBytes, 'scan-manifest.json');
   validateManifest(manifest);
   const findingsBytes = await readJsonFile(root, manifest.scan.findingsRef, fsApi);

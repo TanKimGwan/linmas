@@ -162,6 +162,68 @@ test('T12 A cancellation between the claim and the move leaves nothing behind', 
   assert.deepEqual(await leftovers(root), []);
 });
 
+test('cancellation preserves a replacement at the private staging name', async (t) => {
+  const { root, source, receipt } = await fixture(t);
+  const destination = path.join(root, 'bundle');
+  const stage = path.join(root, '.bundle.fixture.staging');
+  const controller = new AbortController();
+  await assert.rejects(writeProofBundle(destination, source, receipt, {
+    randomId: () => 'fixture', signal: controller.signal,
+    async validateStage(target) {
+      assert.equal(target, stage);
+      await fs.rename(stage, path.join(root, 'displaced'));
+      await fs.mkdir(stage);
+      await fs.writeFile(path.join(stage, 'keep.txt'), 'foreign contents');
+      controller.abort();
+    }
+  }), (error) => {
+    assert.equal(error.category, 'write');
+    assert.match(error.message, /cleanup failed/);
+    assert.equal(error.cause.errors[0].name, 'AbortError');
+    assert.match(error.cause.errors[1].message, /staging directory changed/);
+    return true;
+  });
+  assert.equal(await fs.readFile(path.join(stage, 'keep.txt'), 'utf8'), 'foreign contents');
+  await assert.rejects(fs.lstat(destination), { code: 'ENOENT' });
+  await assert.rejects(fs.lstat(path.join(root, '.bundle.lock')), { code: 'ENOENT' });
+});
+
+test('cancellation surfaces an errno from staging cleanup', async (t) => {
+  const { root, source, receipt } = await fixture(t);
+  const destination = path.join(root, 'bundle');
+  const controller = new AbortController();
+  const denied = Object.assign(new Error('synthetic cleanup failure'), { code: 'EACCES' });
+  const fsApi = { ...fs, async rm() { throw denied; } };
+  await assert.rejects(writeProofBundle(destination, source, receipt, {
+    fsApi, signal: controller.signal, validateStage: () => controller.abort()
+  }), (error) => {
+    assert.equal(error.category, 'write');
+    assert.match(error.message, /cleanup failed/);
+    assert.equal(error.cause.errors[1], denied);
+    return true;
+  });
+  await assert.rejects(fs.lstat(destination), { code: 'ENOENT' });
+  await assert.rejects(fs.lstat(path.join(root, '.bundle.lock')), { code: 'ENOENT' });
+});
+
+test('cancellation after publication preserves the complete bundle', async (t) => {
+  const { root, source, receipt } = await fixture(t);
+  const destination = path.join(root, 'bundle');
+  const controller = new AbortController();
+  const fsApi = {
+    ...fs,
+    async rename(from, to) {
+      await fs.rename(from, to);
+      if (to === destination) controller.abort();
+    }
+  };
+  const result = await writeProofBundle(destination, source, receipt, { fsApi, signal: controller.signal });
+  assert.equal(result.path, destination);
+  assert.equal(controller.signal.aborted, true);
+  assert.equal((await verifyProofBundle(destination)).integrity, 'valid');
+  assert.deepEqual(await leftovers(root), []);
+});
+
 test('T12 A a written bundle keeps its modes and verifies', { skip }, async (t) => {
   const { root, source, receipt } = await fixture(t);
   const result = await writeProofBundle(path.join(root, 'bundle'), source, receipt);

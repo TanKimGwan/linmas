@@ -652,6 +652,126 @@ test('MCP capsule proof checks the source location again after reading the descr
   await assert.rejects(fs.lstat(path.join(root, 'bundle')), { code: 'ENOENT' });
 });
 
+test('MCP capsule proof classifies source filesystem failures', async (t) => {
+  const fixture = await setup();
+  t.after(() => fs.rm(fixture, { recursive: true, force: true }));
+  const root = await fs.realpath(fixture);
+  const source = path.join(root, 'before.json');
+  const dispatch = createLinmasDispatcher();
+  const create = (sourcePath = 'before.json') => dispatch('linmas_proof_create', {
+    workspace_root: root, source_path: sourcePath, bundle_path: 'bundle', confirm_write: true,
+    reviewer: { label: 'Fixture', principal: null }, findings: [], statement: 'Review remains required.'
+  });
+  const error = (code) => Object.assign(new Error(`synthetic ${code}`), { code });
+  const invalidPath = (code) => (cause) => {
+    assert.equal(cause.toolCode, 'invalid_path');
+    assert.equal(cause.cause?.code, code);
+    return true;
+  };
+  await t.test('a file in an intermediate path component', async () => {
+    await assert.rejects(create('before.json/child'), invalidPath('ENOTDIR'));
+  });
+  await t.test('capsule loader lstat denied', async (t) => {
+    const lstat = fs.lstat;
+    let pathInspections = 0;
+    t.mock.method(fs, 'lstat', (target, options) => target === source && !options?.bigint && ++pathInspections === 2
+      ? Promise.reject(error('EACCES')) : lstat(target, options));
+    await assert.rejects(create(), invalidPath('EACCES'));
+  });
+  await t.test('capsule disappears before its file handle is opened', async (t) => {
+    const open = fs.open;
+    t.mock.method(fs, 'open', async (target, ...args) => {
+      if (target === source) await fs.unlink(source);
+      return open(target, ...args);
+    });
+    await assert.rejects(create(), invalidPath('ENOENT'));
+  });
+  await assert.rejects(fs.lstat(path.join(root, 'bundle')), { code: 'ENOENT' });
+});
+
+test('MCP proof create settles timeout cleanup before returning', async (t) => {
+  const fixture = await setup();
+  t.after(() => fs.rm(fixture, { recursive: true, force: true }));
+  const root = await fs.realpath(fixture);
+  const entries = (await fs.readdir(root)).sort();
+  const create = (bundlePath) => createLinmasDispatcher()('linmas_proof_create', {
+    workspace_root: root, source_path: 'before.json', bundle_path: bundlePath, confirm_write: true, timeout_ms: 100,
+    reviewer: { label: 'Fixture', principal: null }, findings: [], statement: 'Review remains required.'
+  });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const mkdir = fs.mkdir;
+  const claim = t.mock.method(fs, 'mkdir', async (target, ...args) => {
+    const result = await mkdir(target, ...args);
+    if (process.platform !== 'win32' ? target === path.join(root, 'cancelled') : target.endsWith('.staging')) t.mock.timers.tick(100);
+    return result;
+  });
+  await assert.rejects(create('cancelled'), { toolCode: 'timeout' });
+  assert.deepEqual((await fs.readdir(root)).sort(), entries);
+  claim.mock.restore();
+
+  const rename = fs.rename;
+  t.mock.method(fs, 'rename', async (from, to) => {
+    if (to === path.join(root, 'published')) t.mock.timers.tick(100);
+    return rename(from, to);
+  });
+  const published = await create('published');
+  assert.equal(published.status, 'executed');
+  assert.equal(published.verification.integrity, 'valid');
+});
+
+for (const sizeChange of ['grows', 'shrinks']) {
+  test(`MCP capsule proof rejects a source that ${sizeChange} during read`, async (t) => {
+    const fixture = await setup();
+    t.after(() => fs.rm(fixture, { recursive: true, force: true }));
+    const root = await fs.realpath(fixture);
+    const source = path.join(root, 'before.json');
+    const { size } = await fs.stat(source);
+    const open = fs.open;
+    let openedHandle;
+    let changed = false;
+    t.mock.method(fs, 'open', async (target, ...args) => {
+      const handle = await open(target, ...args);
+      if (target !== source) return handle;
+      openedHandle = handle;
+      const read = handle.read.bind(handle);
+      t.mock.method(handle, 'read', async (buffer, offset, length, position) => {
+        assert.equal(buffer.length, size + 1);
+        if (!changed) {
+          await fs.truncate(source, sizeChange === 'grows' ? size + 10 : size - 1);
+          changed = true;
+        }
+        return read(buffer, offset, length, position);
+      });
+      return handle;
+    });
+    await assert.rejects(createLinmasDispatcher()('linmas_proof_create', {
+      workspace_root: root, source_path: 'before.json', bundle_path: 'bundle', confirm_write: true,
+      reviewer: { label: 'Fixture', principal: null }, findings: [], statement: 'Review remains required.'
+    }), { toolCode: 'invalid_path', message: /changed while reading/ });
+    assert.equal(changed, true);
+    assert.equal(openedHandle.fd, -1);
+    await assert.rejects(fs.lstat(path.join(root, 'bundle')), { code: 'ENOENT' });
+  });
+}
+
+test('MCP capsule proof accepts a different realpath spelling for the same inode', async (t) => {
+  const fixture = await setup();
+  t.after(() => fs.rm(fixture, { recursive: true, force: true }));
+  const root = await fs.realpath(fixture);
+  const source = path.join(root, 'before.json');
+  const alternate = path.join(root, 'Before.json');
+  // Case-insensitive volumes can already resolve both spellings to the same file.
+  try { await fs.link(source, alternate); }
+  catch (cause) { if (cause?.code !== 'EEXIST') throw cause; }
+  const realpath = fs.realpath;
+  t.mock.method(fs, 'realpath', (target) => target === source ? Promise.resolve(alternate) : realpath(target));
+  const result = await createLinmasDispatcher()('linmas_proof_create', {
+    workspace_root: root, source_path: 'before.json', bundle_path: 'bundle', confirm_write: true,
+    reviewer: { label: 'Fixture', principal: null }, findings: [], statement: 'Review remains required.'
+  });
+  assert.equal(result.verification.integrity, 'valid');
+});
+
 test('offline tools classify invalid artifacts and decisions as input or contract failures', async (t) => {
   const { root, dispatch, reference } = await decisionContext([reviewFinding('F-1', 'High')]);
   try {

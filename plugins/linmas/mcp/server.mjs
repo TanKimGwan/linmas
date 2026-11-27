@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import fs from 'node:fs/promises';
 import { constants as fsConstants, realpathSync } from 'node:fs';
+import { isUtf8 } from 'node:buffer';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { TextDecoder } from 'node:util';
@@ -18,7 +19,7 @@ import { loadCodexSecurityEvidence } from '../src/proof/load-codex-scan.mjs';
 import { loadCapsuleEvidence, sha256 } from '../src/proof/load-evidence.mjs';
 import { buildDecisionReceipt } from '../src/proof/validate-receipt.mjs';
 import { verifyProofBundle } from '../src/proof/verify-bundle.mjs';
-import { writeProofBundle } from '../src/proof/write-bundle.mjs';
+import { unsignedProofBundleSize, writeProofBundle } from '../src/proof/write-bundle.mjs';
 import { normalizeProviderResponse } from '../src/review/normalize-response.mjs';
 import { toPublicReviewError } from '../src/review/public-error.mjs';
 import { prepareProviderExecution, createProviderRegistry } from '../src/providers/registry.mjs';
@@ -51,7 +52,6 @@ const PROVIDER_IDS = Object.freeze(['claude', 'codex']);
 const PROTOCOL_VERSION = '2025-11-25';
 const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BROAD_ROOTS = new Set(['/home', '/tmp', '/var', '/etc', '/usr', '/opt']);
-const PROOF_PATH_ACCESS_CODES = new Set(['EACCES', 'EPERM', 'ENOENT', 'ENOTDIR', 'EISDIR', 'ELOOP', 'EIO', 'ESTALE', 'ENAMETOOLONG']);
 
 const TOOL_DEFINITIONS = Object.freeze([
   {
@@ -140,7 +140,7 @@ const TOOL_DEFINITIONS = Object.freeze([
   {
     name: 'linmas_proof_create',
     title: 'Create Linmas Proof Bundle',
-    description: 'Create an immutable local Proof Chain bundle from validated evidence after explicit write confirmation. It never claims proof of impact.',
+    description: 'Create an immutable local Proof Chain bundle from validated evidence after explicit write confirmation. Keep the workspace and destination parent stable during the call. It never claims proof of impact.',
     kind: 'write',
     inputSchema: commonSchema({
       required: ['workspace_root', 'source_path', 'bundle_path', 'reviewer', 'findings', 'statement', 'confirm_write'],
@@ -232,14 +232,14 @@ export function createLinmasDispatcher({
     try {
       const args = validateToolArguments(definition, rawArguments);
       const timeoutMs = args.timeout_ms ?? TOOL_TIMEOUTS[definition.kind].defaultMs;
-      const operation = (signal) => {
+      const operation = (signal, settleWrite) => {
         switch (name) {
           case 'linmas_review_prepare': return reviewPrepare(args);
           case 'linmas_review_decide': return reviewDecide(args, context.elicit, reviewReferences);
           case 'linmas_review_compare': return reviewCompare(args, signal);
           case 'linmas_policy_evaluate': return policyEvaluate(args, pluginRoot, signal);
           case 'linmas_proof_verify': return proofVerify(args, signal);
-          case 'linmas_proof_create': return proofCreate(args, signal);
+          case 'linmas_proof_create': return proofCreate(args, signal, settleWrite);
           case 'linmas_review_execute': return reviewExecute(args, pluginRoot, registry, env, signal, rememberReview, transmission);
           default: throw toolError('unknown_tool', 'unknown tool', undefined, {
             stage: 'argument-validation',
@@ -597,34 +597,63 @@ async function proofVerify(args) {
   };
 }
 
-async function proofCreate(args, signal) {
+async function proofCreate(args, signal, settleWrite) {
   const workspace = await validateWorkspaceRoot(args.workspace_root);
   throwIfAborted(signal);
   const sourcePath = resolveRelative(workspace, args.source_path, 'proof source');
-  await assertNoSymlinkComponents(workspace, sourcePath);
+  try { await assertNoSymlinkComponents(workspace, sourcePath, { allowMissing: false }); }
+  catch (cause) { throw proofPathError(cause, 'proof source could not be resolved'); }
   throwIfAborted(signal);
   const sourceFiles = new Map();
   const sourceStat = await assertBoundedTree(sourcePath, MAX_PROOF_TREE_BYTES, 'proof source', sourceFiles);
   throwIfAborted(signal);
   const destination = await prepareNewDirectory(workspace, args.bundle_path, 'proof bundle');
   throwIfAborted(signal);
-  const fsApi = { ...fs, readFile: (target) => readCheckedProofFile(target, sourceFiles.get(target)) };
+  const directory = sourceStat.isDirectory();
+  const sourceAccessError = (target, cause) => {
+    const fsCause = cause?.toolCode === 'invalid_path' ? cause.cause : cause;
+    // The scan loader inspects only its root and the three required JSON files.
+    if (directory && target !== sourcePath && fsCause?.code === 'ENOENT') {
+      return invalidSealedScan(cause, `${path.basename(target)} is required`);
+    }
+    return proofPathError(cause, 'proof source could not be read');
+  };
+  const fsApi = {
+    async lstat(target) {
+      try { return await fs.lstat(target); }
+      catch (cause) { throw sourceAccessError(target, cause); }
+    },
+    readFile: (target) => readCheckedProofFile(target, sourceFiles.get(target)).catch((cause) => { throw sourceAccessError(target, cause); })
+  };
   let source;
-  if (sourceStat.isDirectory()) {
-    try {
+  try {
+    if (directory) {
       await assertCheckedProofPath(sourcePath, sourceStat, 'proof source');
       source = await awaitWithAbort(signal, () => loadCodexSecurityEvidence(sourcePath, { fsApi }));
       await assertCheckedProofPath(sourcePath, sourceStat, 'proof source');
-    } catch (cause) {
-      const accessError = cause instanceof ProofError && cause.category === 'input' ? cause.cause : cause;
-      if (PROOF_PATH_ACCESS_CODES.has(accessError?.code)) throw toolError('invalid_path', 'proof source directory could not be read', cause);
-      if (!(cause instanceof ProofError)) throw cause;
-      throw toolError('contract_violation', `proof source directory must be a valid sealed Codex Security scan: ${cause.message}`, cause, {
-        reasonCode: 'SEALED_CODEX_SCAN_INVALID', field: 'source_path'
-      });
+    } else {
+      source = await awaitWithAbort(signal, () => loadCapsuleEvidence(sourcePath, { fsApi }));
     }
-    throwIfAborted(signal);
+  } catch (cause) {
+    if (cause instanceof ProofError && cause.cause?.toolCode) throw cause.cause;
+    if (directory && cause instanceof ProofError) throw invalidSealedScan(cause);
+    throw cause;
   }
+  const now = new Date();
+  let receipt;
+  try {
+    receipt = buildDecisionReceipt({
+      subject: { kind: source.kind, sha256: source.sourceSha256 },
+      reviewer: args.reviewer,
+      findings: args.findings,
+      statement: args.statement,
+      now
+    });
+  } catch (cause) { throw toolError('invalid_input', 'proof decision receipt is invalid', cause); }
+  if (unsignedProofBundleSize(source, receipt, now) > MAX_PROOF_TREE_BYTES) {
+    throw toolError('input_too_large', 'proof bundle exceeds the bounded size limit');
+  }
+  throwIfAborted(signal);
   if (!args.confirm_write) {
     return {
       status: 'prepared',
@@ -635,30 +664,18 @@ async function proofCreate(args, signal) {
       write: { confirmed: false, sourcePath: args.source_path, bundlePath: args.bundle_path, signing: false }
     };
   }
-  throwIfAborted(signal);
-  source ??= await awaitWithAbort(signal, () => loadCapsuleEvidence(sourcePath, { fsApi }));
-  throwIfAborted(signal);
-  let receipt;
-  try {
-    receipt = buildDecisionReceipt({
-      subject: { kind: source.kind, sha256: source.sourceSha256 },
-      reviewer: args.reviewer,
-      findings: args.findings,
-      statement: args.statement
-    });
-  } catch (cause) { throw toolError('invalid_input', 'proof decision receipt is invalid', cause); }
-  throwIfAborted(signal);
-  let created;
   let verified;
-  try {
-    created = await writeProofBundle(destination, source, receipt, { signal });
-    await awaitWithAbort(signal, () => assertBoundedTree(created.path, MAX_PROOF_TREE_BYTES, 'proof bundle'));
-    verified = await awaitWithAbort(signal, () => verifyProofBundle(created.path));
-    throwIfAborted(signal);
-  } catch (error) {
-    if (created?.path) await fs.rm(created.path, { recursive: true, force: true }).catch(() => {});
-    throw error;
-  }
+  settleWrite();
+  await writeProofBundle(destination, source, receipt, {
+    now, signal,
+    async validateStage(stage) {
+      await awaitWithAbort(signal, () => assertBoundedTree(stage, MAX_PROOF_TREE_BYTES, 'proof bundle'));
+      verified = await awaitWithAbort(signal, () => verifyProofBundle(stage));
+    }
+  }).catch((cause) => {
+    if (cause?.code === 'ABORT_ERR' && signal.aborted) throw signal.reason;
+    throw cause;
+  });
   return {
     status: 'executed',
     operation: 'proof_create',
@@ -674,6 +691,12 @@ async function proofCreate(args, signal) {
       manifestSha256: verified.manifestSha256
     }
   };
+}
+
+function invalidSealedScan(cause, detail = cause.message) {
+  return toolError('contract_violation', `proof source directory must be a valid sealed Codex Security scan: ${detail}`, cause, {
+    reasonCode: 'SEALED_CODEX_SCAN_INVALID', field: 'source_path'
+  });
 }
 
 async function reviewExecute(args, pluginRoot, registry, env, signal, rememberReview, transmission) {
@@ -886,15 +909,14 @@ async function validateWorkspaceRoot(rawRoot) {
   if (stat.isSymbolicLink()) throw toolError('invalid_path', 'workspace_root must not resolve through a symlink');
   if (!stat.isDirectory()) throw toolError('invalid_path', 'workspace_root must be a regular directory');
   // Canonicalize inherited prefixes (e.g. macOS /var -> /private/var) so benign
-  // system symlinks are accepted; all later workspace-relative checks and writes
-  // then operate on the canonical root, so paths land exactly where inspected.
+  // system symlinks are accepted. Later path-based operations assume a stable workspace.
   let root;
   let canonical;
   try {
     root = await fs.realpath(requested);
     canonical = await fs.lstat(root, { bigint: true });
   } catch (cause) { throw toolError('invalid_path', 'workspace_root could not be resolved', cause); }
-  if (!canonical.isDirectory() || stat.dev !== canonical.dev || stat.ino !== canonical.ino) {
+  if (!canonical.isDirectory() || stat.ino === 0n || stat.dev !== canonical.dev || stat.ino !== canonical.ino) {
     throw toolError('invalid_path', 'workspace_root changed during resolution');
   }
   if (BROAD_ROOTS.has(root) || root === path.parse(root).root) throw toolError('invalid_path', 'workspace_root is too broad');
@@ -925,7 +947,7 @@ async function prepareNewDirectory(workspace, rawPath, label) {
   return target;
 }
 
-async function assertNoSymlinkComponents(workspace, target, { allowWorkspaceRoot = false } = {}) {
+async function assertNoSymlinkComponents(workspace, target, { allowWorkspaceRoot = false, allowMissing = true } = {}) {
   const relative = path.relative(workspace, target);
   if ((!allowWorkspaceRoot && relative === '') || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) throw toolError('invalid_path', 'path is outside workspace_root');
   let current = workspace;
@@ -935,13 +957,19 @@ async function assertNoSymlinkComponents(workspace, target, { allowWorkspaceRoot
       const stat = await fs.lstat(current);
       if (stat.isSymbolicLink()) throw toolError('invalid_path', 'path contains a symlink');
     } catch (cause) {
-      if (cause?.code === 'ENOENT') break;
+      if (allowMissing && cause?.code === 'ENOENT') break;
       throw cause;
     }
   }
 }
 
+function proofPathError(cause, message) {
+  const errno = Number.isInteger(cause?.errno) || /^E[A-Z0-9]+$/.test(cause?.code ?? '');
+  return errno ? toolError('invalid_path', message, cause) : cause;
+}
+
 function sameProofSnapshot(checked, current) {
+  // Reject filesystems that report inode 0, which cannot establish identity.
   return checked.ino !== 0n && checked.dev === current.dev && checked.ino === current.ino
     && checked.mode === current.mode && checked.size === current.size
     && checked.birthtimeNs === current.birthtimeNs && checked.mtimeNs === current.mtimeNs
@@ -952,10 +980,13 @@ async function assertCheckedProofPath(target, checked, label) {
   // The target was constructed under the canonical workspace root.
   try {
     const real = await fs.realpath(target);
-    if (path.relative(target, real) === '' && sameProofSnapshot(checked, await fs.lstat(target, { bigint: true }))) return;
+    // A different spelling can be legitimate on a case-insensitive volume.
+    if (real !== target) await assertNoSymlinkComponents(path.parse(target).root, target, { allowMissing: false });
+    if (sameProofSnapshot(checked, await fs.lstat(real, { bigint: true }))) {
+      if (real === target || sameProofSnapshot(checked, await fs.lstat(target, { bigint: true }))) return;
+    }
   } catch (cause) {
-    if (!PROOF_PATH_ACCESS_CODES.has(cause?.code)) throw cause;
-    throw toolError('invalid_path', `${label} could not be resolved`, cause);
+    throw proofPathError(cause, `${label} could not be resolved`);
   }
   throw toolError('invalid_path', `${label} changed after inspection`);
 }
@@ -963,39 +994,35 @@ async function assertCheckedProofPath(target, checked, label) {
 async function readCheckedProofFile(target, checked) {
   if (!checked?.isFile()) throw toolError('invalid_path', 'proof source file was not inspected');
   await assertCheckedProofPath(target, checked, 'proof source file');
-  let flags = fsConstants.O_RDONLY;
   // Windows Node lacks these flags. As in Codex auth inspection, authenticate the handle before reading it.
-  if (process.platform !== 'win32') {
-    if (!Number.isInteger(fsConstants.O_NOFOLLOW) || !Number.isInteger(fsConstants.O_NONBLOCK)) {
-      throw toolError('invalid_path', 'safe proof source file open is unavailable');
-    }
-    flags |= fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK;
+  const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fsConstants;
+  if (process.platform !== 'win32' && (!Number.isInteger(O_NOFOLLOW) || !Number.isInteger(O_NONBLOCK))) {
+    throw toolError('invalid_path', 'safe proof source file open is unavailable');
   }
-  let handle;
+  const flags = O_RDONLY | (O_NOFOLLOW ?? 0) | (O_NONBLOCK ?? 0);
   try {
-    handle = await fs.open(target, flags);
-    const opened = await handle.stat({ bigint: true });
-    if (!opened.isFile() || !sameProofSnapshot(checked, opened)) throw toolError('invalid_path', 'proof source file changed before reading');
-    await assertCheckedProofPath(target, opened, 'proof source file');
+    const handle = await fs.open(target, flags);
+    try {
+      const opened = await handle.stat({ bigint: true });
+      if (!opened.isFile() || !sameProofSnapshot(checked, opened)) throw toolError('invalid_path', 'proof source file changed before reading');
+      await assertCheckedProofPath(target, checked, 'proof source file');
 
-    // Read at most the checked size plus one byte to detect growth.
-    const bytes = Buffer.alloc(Number(opened.size) + 1);
-    let offset = 0;
-    while (offset < bytes.length) {
-      const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
-      if (bytesRead === 0) break;
-      offset += bytesRead;
-    }
-    if (BigInt(offset) !== opened.size || !sameProofSnapshot(opened, await handle.stat({ bigint: true }))) {
-      throw toolError('invalid_path', 'proof source file changed while reading');
-    }
-    await assertCheckedProofPath(target, opened, 'proof source file');
-    return bytes.subarray(0, offset);
+      // Read at most the checked size plus one byte to detect growth.
+      const bytes = Buffer.alloc(Number(checked.size) + 1);
+      let offset = 0;
+      while (offset < bytes.length) {
+        const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+        if (bytesRead === 0) break;
+        offset += bytesRead;
+      }
+      if (BigInt(offset) !== checked.size || !sameProofSnapshot(checked, await handle.stat({ bigint: true }))) {
+        throw toolError('invalid_path', 'proof source file changed while reading');
+      }
+      await assertCheckedProofPath(target, checked, 'proof source file');
+      return bytes.subarray(0, offset);
+    } finally { await handle.close(); }
   } catch (cause) {
-    if (PROOF_PATH_ACCESS_CODES.has(cause?.code)) throw toolError('invalid_path', 'proof source file could not be read', cause);
-    throw cause;
-  } finally {
-    await handle?.close();
+    throw proofPathError(cause, 'proof source file could not be read');
   }
 }
 
@@ -1006,7 +1033,7 @@ async function assertBoundedTree(target, maxBytes, label, files) {
   async function inspect(candidate) {
     let stat;
     try { stat = await fs.lstat(candidate, { bigint: true }); }
-    catch { throw toolError('invalid_path', `${label} could not be inspected`); }
+    catch (cause) { throw proofPathError(cause, `${label} could not be inspected`); }
     if (stat.isSymbolicLink()) throw toolError('invalid_path', `${label} contains a symlink`);
     if (++entries > 4096) throw toolError('input_too_large', `${label} contains too many entries`);
     if (stat.isDirectory()) directories.push([candidate, stat]);
@@ -1023,15 +1050,19 @@ async function assertBoundedTree(target, maxBytes, label, files) {
   for (const [directory, stat] of directories) {
     await assertCheckedProofPath(directory, stat, label);
     try {
-      const dir = await fs.opendir(directory);
+      const dir = await fs.opendir(directory, { encoding: 'buffer' });
       try {
         await assertCheckedProofPath(directory, stat, label);
         let entry;
-        while ((entry = await dir.read()) !== null) await inspect(path.join(directory, entry.name));
+        while ((entry = await dir.read()) !== null) {
+          if (!isUtf8(entry.name)) throw toolError('invalid_path', `${label} contains a name that is not UTF-8`);
+          await inspect(path.join(directory, entry.name.toString('utf8')));
+        }
       } finally { await dir.close(); }
     } catch (cause) {
-      if (PROOF_PATH_ACCESS_CODES.has(cause?.code)) throw toolError('invalid_path', `${label} could not be listed`, cause);
-      throw cause;
+      // Node can fail to construct a Buffer-named Dirent when the filesystem omits its type.
+      if (cause?.code === 'ERR_INVALID_ARG_TYPE') throw toolError('invalid_path', `${label} could not be listed with raw names`, cause);
+      throw proofPathError(cause, `${label} could not be listed`);
     }
     // ponytail: fs.Dir exposes no descriptor. Recheck after listing until Node supports handle-relative traversal.
     await assertCheckedProofPath(directory, stat, label);
@@ -1065,16 +1096,19 @@ function boundedOutput(value) {
 function withTimeout(operation, timeoutMs) {
   const controller = new AbortController();
   let timer;
+  let settlingWrite = false;
   const operationPromise = Promise.resolve()
-    .then(() => operation(controller.signal))
+    .then(() => operation(controller.signal, () => { settlingWrite = true; }))
     .then((result) => {
-      throwIfAborted(controller.signal);
+      if (!settlingWrite) throwIfAborted(controller.signal);
       return result;
     });
   const timeoutPromise = new Promise((_, reject) => {
     timer = setTimeout(() => {
-      controller.abort(toolError('timeout', 'tool operation timed out'));
-      reject(toolError('timeout', 'tool operation timed out'));
+      const error = toolError('timeout', 'tool operation timed out');
+      controller.abort(error);
+      // Proof writes settle after cleanup, or complete if their rename is already in flight.
+      if (!settlingWrite) reject(error);
     }, timeoutMs);
   });
   return Promise.race([operationPromise, timeoutPromise]).finally(() => clearTimeout(timer));
