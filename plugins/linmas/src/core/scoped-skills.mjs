@@ -19,10 +19,10 @@ function sameNode(left, right) {
   return Boolean(left && right && left.dev === right.dev && left.ino === right.ino);
 }
 
-export function digestDirectory(directory) {
+export function digestDirectory(directory, entries) {
   const hash = createHash('sha256');
-  function walk(current, prefix = '') {
-    for (const name of fs.readdirSync(current).sort()) {
+  function walk(current, prefix = '', names = fs.readdirSync(current)) {
+    for (const name of [...names].sort()) {
       const fullPath = path.join(current, name);
       const relative = prefix ? `${prefix}/${name}` : name;
       const stat = fs.lstatSync(fullPath);
@@ -39,7 +39,7 @@ export function digestDirectory(directory) {
       }
     }
   }
-  walk(directory);
+  walk(directory, '', entries);
   return hash.digest('hex');
 }
 
@@ -475,7 +475,7 @@ function copyTree(source, destination) {
   fs.cpSync(source, destination, { recursive: true, force: false, errorOnExist: true, dereference: false });
 }
 
-function writeSnapshotAt(parentAnchor, fileName, contents) {
+function writeSnapshotAt(parentAnchor, fileName, contents, { readIdentity = true } = {}) {
   parentAnchor.assertCurrent();
   const parent = parentAnchor.parentPath;
   const destination = path.join(parent, fileName);
@@ -486,12 +486,12 @@ function writeSnapshotAt(parentAnchor, fileName, contents) {
   const fd = fs.openSync(tempPath, 'wx', 0o600);
   const tempIdentity = fs.fstatSync(fd, { bigint: true });
   try {
-    fs.writeFileSync(fd, contents);
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
-  }
-  try {
+    try {
+      fs.writeFileSync(fd, contents);
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
     parentAnchor.assertCurrent();
     fs.renameSync(tempPath, destination);
   } catch (error) {
@@ -501,7 +501,7 @@ function writeSnapshotAt(parentAnchor, fileName, contents) {
     }
     throw error;
   }
-  return lstatMaybe(destination);
+  if (readIdentity) return lstatMaybe(destination);
 }
 
 function acquireScopeLock(scopeRoot) {
@@ -541,7 +541,7 @@ export function updateScopedManifest(scopeRoot, scope, update) {
       const manifest = readScopedManifest(path.join(anchor.parentPath, fileName), scope);
       return update(manifest, (next) => {
         validateScopedManifest(next, scope);
-        writeSnapshotAt(anchor, fileName, `${JSON.stringify(next, null, 2)}\n`);
+        writeSnapshotAt(anchor, fileName, `${JSON.stringify(next, null, 2)}\n`, { readIdentity: false });
       }, anchor);
     });
   } finally {

@@ -120,12 +120,20 @@ export function validateScopedManifest(manifest, expectedScope) {
     const absolute = (value) => typeof value === 'string' && path.isAbsolute(value) && !value.includes('\0') && path.resolve(value) === value;
     if (scope !== (expectedScope === 'global' ? 'user' : 'project')
       || !absolute(configPath) || typeof registered !== 'boolean'
-      || server?.type !== 'stdio' || server?.command !== 'node' || !Array.isArray(server.args)
+      || server?.type !== 'stdio' || server?.command !== 'node' || Object.keys(server).length !== 4 || !Array.isArray(server.args)
       || server.args.length !== 2 || !absolute(server.args[0]) || server.args[1] !== '--stdio'
-      || typeof server.env?.LINMAS_MCP_INSTALL_ID !== 'string' || !/^[a-f0-9-]{36}$/.test(server.env.LINMAS_MCP_INSTALL_ID)
+      || typeof server.env?.LINMAS_MCP_INSTALL_ID !== 'string' || Object.keys(server.env).length !== 1
+      || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(server.env.LINMAS_MCP_INSTALL_ID)
       || runtime?.path !== MCP_RUNTIME_DIRECTORY || typeof runtime.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(runtime.sha256)
       || typeof runtime.device !== 'string' || !/^\d+$/.test(runtime.device)
-      || typeof runtime.inode !== 'string' || !/^\d+$/.test(runtime.inode)) {
+      || typeof runtime.inode !== 'string' || !/^\d+$/.test(runtime.inode)
+      || ((runtime.version !== undefined || runtime.sourceSha256 !== undefined)
+        && (typeof runtime.version !== 'string' || !runtime.version.trim()
+          || typeof runtime.sourceSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(runtime.sourceSha256)))
+      || (runtime.storage !== undefined && (typeof runtime.storage !== 'string' || !/^\.linmas-mcp-[a-zA-Z0-9]{6}$/.test(runtime.storage)
+        || !['birthtimeNs', 'storageDevice', 'storageInode', 'storageBirthtimeNs', 'linkInode', 'linkBirthtimeNs']
+          .every((field) => typeof runtime[field] === 'string' && /^\d+$/.test(runtime[field]))))
+      || (manifest.claudeMcp.verificationPending !== undefined && (manifest.claudeMcp.verificationPending !== true || registered))) {
       throw new Error('Manifest Claude MCP entry is invalid');
     }
   }

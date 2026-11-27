@@ -336,19 +336,21 @@ export function removeSafeLeaf(installRoot, targetPath, expectedIdentity, { plat
   const name = path.basename(targetPath);
   const originalPath = path.join(anchors.parent.path, name);
   const quarantinePath = path.join(anchors.parent.path, `.linmas-remove.${process.pid}.${randomUUID()}.tmp`);
+  const isExpected = (current) => current && expectedIdentity && sameDirectory(expectedIdentity, current)
+    && (expectedIdentity.birthtimeNs === undefined || expectedIdentity.birthtimeNs === current.birthtimeNs);
   try {
     assertAnchorCurrent(anchors.root, installRoot, 'Install root');
     assertAnchorCurrent(anchors.parent, parentPath, 'Mutation parent');
     const current = statWithoutFollowing(originalPath);
     if (!current) return false;
-    if (!expectedIdentity || !sameDirectory(expectedIdentity, current)) {
+    if (!isExpected(current)) {
       throw new Error('Refusing to remove a changed filesystem entry');
     }
     if (pathExists(quarantinePath)) throw new Error('Removal quarantine already exists');
     fs.renameSync(originalPath, quarantinePath);
     try {
       const moved = statWithoutFollowing(quarantinePath);
-      if (!moved || !sameDirectory(expectedIdentity, moved)) throw new Error('Filesystem entry changed during removal');
+      if (!isExpected(moved)) throw new Error('Filesystem entry changed during removal');
       if (moved.isSymbolicLink() || moved.isFile()) fs.unlinkSync(quarantinePath);
       else if (moved.isDirectory()) fs.rmSync(quarantinePath, { recursive: true, force: false });
       else throw new Error('Refusing to remove a non-regular filesystem entry');

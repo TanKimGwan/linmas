@@ -33,8 +33,10 @@ Codex is the primary native integration and the reference path for OpenAI Build 
 | AI agent or surface | Compatibility level | Available Linmas surface |
 | --- | --- | --- |
 | Codex | **Primary / native** | Git marketplace plugin, eleven skills, seven native MCP tools, managed skill directory, and Codex provider-backed review. |
-| Claude Code | **Managed installation adapter** | Managed installation of eleven skills with optional MCP registration through the Claude Code CLI. Registration is verified on Linux with Node.js 24+. Claude Code form elicitation remains unverified. |
+| Claude Code | **Managed installation adapter** | Managed installation of eleven skills with optional MCP registration through the Claude Code CLI. Claude Code form elicitation remains unverified. |
 | Gemini CLI and other coding agents | **Portable / manual** | Import or adapt the relevant `skills/linmas-*/SKILL.md` instructions if the agent supports equivalent project or user instructions. There is no Gemini-specific installer, provider adapter, MCP registration, or verified parity claim yet. |
+
+Automated tests use a simulated Claude CLI. A manual smoke test with Claude Code 2.1.332 on Linux with Node.js 24 listed seven tools in project scope and confirmed that uninstall reversed the registration. Other Claude Code versions, macOS, Windows, and Claude Code form elicitation remain unverified. This release was verified offline and does not establish live provider or production runtime behavior.
 
 Portable compatibility covers the defensive instruction content, not automatic installation or identical runtime behavior. Human review, authorization, and the Linmas safety boundary still apply in every host.
 
@@ -207,9 +209,13 @@ node bin/linmas.mjs uninstall --skill linmas-secure-code-reviewer --agent claude
 
 Local edits and files without a valid Linmas ownership record are preserved. Replacing modified or unmanaged skills requires interactive backup confirmation. Scoped apply is supported on POSIX systems with the required safe filesystem primitives. Windows fails closed before writing. Install the Codex MCP plugin through the marketplace.
 
-For Claude Code, the installer previews the stdio command and offers to register `linmas`. Global scope maps to Claude's `user` scope. Project scope uses Claude's `project` scope and adds a machine-specific absolute path to the project's `.mcp.json`. Claude Code may require project approval when you open it. The installer copies the runtime into `.agents/linmas-mcp` under the selected home or project and registers its absolute `mcp/server.mjs` path. To refresh an existing copy, uninstall and reinstall.
+For Claude Code, the installer previews the stdio command and offers to register `linmas`. Global scope maps to Claude's `user` scope. Project scope uses Claude's `project` scope and adds a machine-specific absolute path to the project's `.mcp.json`. Claude Code may require project approval when you open it. The installer copies the runtime into a private directory under `.agents` in the selected home or project and registers the absolute path to `.agents/linmas-mcp/mcp/server.mjs`.
 
-`--yes` confirms the scoped preview, including MCP. Use `--no-mcp` for skills only or `--dry-run` to preview without writing. With no `claude` binary on PATH, Linmas keeps the installed skills and prints a manual registration command for the managed runtime. Manually registered entries stay under your ownership. Uninstall cleans up the owned registration and runtime after the last managed Claude skill is removed from that scope. A replacement entry is preserved along with the runtime. Use `linmas doctor --scope project|global` to check the recorded registration.
+`--yes` confirms the scoped preview, including MCP. It does not approve replacing modified or unmanaged content. Use the interactive preview and backup confirmation for skill replacements. Use `--no-mcp` for skills only or `--dry-run` to preview without writing.
+
+Rerun `linmas install` to refresh an outdated runtime at the same registered path when Linmas still owns the copy and its content is unchanged. Linmas preserves modified or replaced runtimes and prints recovery steps.
+
+If `claude` is missing, the skill install succeeds. Rerun `linmas install` after installing Claude Code or adding its directory to PATH. An entry you register independently has no Linmas install ID and stays user-owned. Linmas cleans up its registration and runtime when the last managed Claude skill in the scope is removed. Claude Code removes MCP entries by name, so keep other processes from changing the Claude configuration during uninstall. Use `linmas doctor --scope project|global` to check the entry and runtime.
 
 The older unscoped install/uninstall commands and version 1 host manifests remain available. For a global Claude migration, the legacy command and managed installer target the same `$CLAUDE_CONFIG_DIR/skills/<skill>` path (default `$HOME/.claude/skills/<skill>`). Archive and verify the legacy directory and manifest, remove the v1 entry, then install the managed global copy; running legacy uninstall after the scoped install can delete the replacement. For Claude Code, create and verify an archive on a POSIX system:
 
