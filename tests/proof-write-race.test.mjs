@@ -258,7 +258,7 @@ test('T12 A a failed move releases the claim and leaves no staging, lock, or par
   assert.deepEqual(await leftovers(root), []);
 });
 
-for (const [operation, code] of [['open', 'EMFILE'], ['stat', 'EIO']]) {
+for (const [operation, code] of [['open', 'EMFILE'], ['stat', 'EIO'], ['stat', 'ENOENT']]) {
   test(`a failed publish still releases the claim when pinning ${operation} fails with ${code}`, { skip: process.platform !== 'linux' }, async (t) => {
     const { root, source, receipt } = await fixture(t);
     const destination = path.join(root, 'bundle');

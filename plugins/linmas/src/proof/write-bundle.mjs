@@ -244,7 +244,9 @@ async function releaseClaim(target, claim, fsApi, privatePath) {
   if (!await stillClaimed(target, claim, fsApi)) return;
   const handle = await pinDirectory(target, claim, fsApi, async (cause) => {
     // Use the same in-place fallback as a failed move aside.
-    if (cause?.code !== 'ENOENT' && await stillClaimed(target, claim, fsApi)) await removeEmptyClaim(target, fsApi);
+    // stillClaimed treats a missing destination as not claimed, so any pin
+    // failure, including ENOENT from the handle, is safe to re-check here.
+    if (await stillClaimed(target, claim, fsApi)) await removeEmptyClaim(target, fsApi);
     return null;
   }).catch((cause) => {
     if (cause?.code !== 'ENOENT') throw cause;
