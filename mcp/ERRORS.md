@@ -42,6 +42,8 @@ Capsule build, validation, and write failures after provider response use `CONTR
 
 An invalid sealed scan supplied to `linmas_proof_create` uses `CONTRACT_VIOLATION`, stage `argument-validation`, reason `SEALED_CODEX_SCAN_INVALID`, field `source_path`, and message “The proof source directory must be a valid sealed Codex Security scan.”
 
+`linmas_proof_create` and `linmas_proof_verify` use `INPUT_TOO_LARGE` when the bundle exceeds the shared byte or entry limit. Create runs bundle cleanup before returning the error.
+
 A policy rejected before transmission retains `POLICY_UNSUPPORTED` with `POLICY_SPECIALIST_UNSUPPORTED` or `POLICY_MODE_UNSUPPORTED`. A provider response with a specialist the policy rejects uses the separate `POLICY_RESULT_INCOMPATIBLE` code, stage `normalization`, and `POLICY_RESPONSE_SPECIALIST_UNSUPPORTED`; it omits request `field` and `allowedValues` because the submitted specialist was valid. The original policy code keeps its request-validation meaning, and the existing mode guard remains unchanged.
 
 User-supplied capsules, policy packs, proof bundles, and decision receipts are validated at their tool boundary. Invalid artifact schemas use `CONTRACT_VIOLATION` with its existing `argument-validation` default; invalid receipt fields, duplicate finding IDs, approval language, review references, and decision form content use the existing input or decision codes. Filesystem access failures while reading a capsule or reading or listing a proof source directory after path validation use `INVALID_PATH`. `INTERNAL_ERROR` is reserved for unclassified failures outside these validation operations.

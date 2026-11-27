@@ -117,14 +117,38 @@ test('MCP proof create accepts only confined, bounded and sealed scan directorie
     if (internalMessage) assert.match(internalError.message, internalMessage);
   };
 
+  const workspaceEntries = (await fs.readdir(root)).sort();
   assert.equal((await create('scan', 'bundle', false)).structuredContent.status, 'prepared');
-  await assert.rejects(fs.lstat(path.join(root, 'bundle')), { code: 'ENOENT' });
+  assert.deepEqual((await fs.readdir(root)).sort(), workspaceEntries);
   const { structuredContent: executed } = await create('scan', 'bundle');
   assert.equal(executed.status, 'executed');
   assert.equal(executed.verification.integrity, 'valid');
-  const verified = await verifyProofBundle(path.join(root, 'bundle'));
-  assert.equal(verified.source.kind, 'codex-security-scan');
-  assert.equal(verified.source.sha256, digest(manifestBytes));
+  const verify = () => dispatch('linmas_proof_verify', { workspace_root: root, bundle_path: 'bundle' });
+  const { status, verification } = await verify();
+  assert.equal(status, 'verified');
+  assert.equal(verification.manifestSha256, executed.verification.manifestSha256);
+  assert.equal(verification.source.kind, 'codex-security-scan');
+  assert.equal(verification.source.sha256, digest(manifestBytes));
+
+  await t.test('workspace resolution must match the originally inspected directory', async (t) => {
+    const realpath = fs.realpath;
+    const outside = await realpath(parent);
+    t.mock.method(fs, 'realpath', (target) => target === root ? Promise.resolve(outside) : realpath(target));
+    await reject('scan', 'INVALID_PATH', { confirmWrite: false, internalMessage: /workspace_root changed/ });
+  });
+
+  await t.test('create rejects and removes bundles above the verify byte limit', async (t) => {
+    const lstat = fs.lstat;
+    const canonicalRoot = await fs.realpath(root);
+    const reports = new Set(['bundle', 'rejected'].map((name) => path.join(canonicalRoot, name, 'report.md')));
+    t.mock.method(fs, 'lstat', async (target, options) => {
+      const stat = await lstat(target, options);
+      if (reports.has(target)) stat.size += typeof stat.size === 'bigint' ? BigInt(MAX_PROOF_TREE_BYTES) : MAX_PROOF_TREE_BYTES;
+      return stat;
+    });
+    await assert.rejects(verify(), { toolCode: 'input_too_large', message: /proof bundle exceeds/ });
+    await reject('scan', 'INPUT_TOO_LARGE', { internalMessage: /proof bundle exceeds/ });
+  });
 
   const dirLinkType = process.platform === 'win32' ? 'junction' : 'dir';
   await fs.symlink(scanRoot, path.join(root, 'scan-link'), dirLinkType);
@@ -141,6 +165,40 @@ test('MCP proof create accepts only confined, bounded and sealed scan directorie
   await fs.truncate(extraFile, MAX_PROOF_TREE_BYTES + 1);
   await reject('scan', 'INPUT_TOO_LARGE');
   await fs.unlink(extraFile);
+
+  await t.test('directory listing stops at the entry bound and closes on listing errors', async (t) => {
+    const rootPath = await fs.realpath(scanRoot);
+    const opendir = fs.opendir;
+    let reads;
+    let closed;
+    let readError;
+    t.mock.method(fs, 'opendir', async (target, options) => {
+      if (target !== rootPath) return opendir(target, options);
+      return {
+        async read() {
+          reads += 1;
+          assert.ok(reads <= 4096, 'read continued past the entry limit');
+          if (readError) throw readError;
+          return { name: 'empty' };
+        },
+        async close() { closed = true; }
+      };
+    });
+    await fs.writeFile(path.join(scanRoot, 'empty'), '');
+    reads = 0;
+    closed = false;
+    await reject('scan', 'INPUT_TOO_LARGE', { internalMessage: /too many entries/ });
+    assert.equal(reads, 4096);
+    assert.equal(closed, true);
+
+    reads = 0;
+    closed = false;
+    readError = Object.assign(new Error('synthetic listing error'), { code: 'EIO' });
+    await reject('scan', 'INVALID_PATH');
+    assert.equal(reads, 1);
+    assert.equal(closed, true);
+    await fs.unlink(path.join(scanRoot, 'empty'));
+  });
 
   const manifestPath = path.join(scanRoot, 'scan-manifest.json');
   await t.test('unreadable scan entries use INVALID_PATH', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async () => {
@@ -185,6 +243,38 @@ test('MCP proof create accepts only confined, bounded and sealed scan directorie
   await fs.writeFile(manifestPath, manifestBytes);
   await fs.appendFile(path.join(scanRoot, 'findings.json'), '\n');
   await reject('scan', 'CONTRACT_VIOLATION', { reasonCode, internalMessage: /hash mismatch/ });
+});
+
+test('MCP scan proof rejects a parent substitution before reading an unchecked handle', async (t) => {
+  const parent = await fs.mkdtemp(path.join(os.tmpdir(), 'linmas-mcp-scan-swap-'));
+  t.after(() => fs.rm(parent, { recursive: true, force: true }));
+  const root = path.join(await fs.realpath(parent), 'workspace');
+  const sourceParent = path.join(root, 'input');
+  const otherParent = path.join(path.dirname(root), 'other');
+  await fs.mkdir(sourceParent, { recursive: true });
+  await fs.mkdir(otherParent);
+  const { scanRoot } = await makeScan(sourceParent);
+  await makeScan(otherParent);
+  const open = fs.open;
+  let substituted = false;
+  let openedHandle;
+  t.mock.method(fs, 'open', async (target, flags, ...args) => {
+    if (target !== path.join(scanRoot, 'scan-manifest.json')) return open(target, flags, ...args);
+    await fs.rename(sourceParent, path.join(root, 'displaced'));
+    await fs.symlink(otherParent, sourceParent, process.platform === 'win32' ? 'junction' : 'dir');
+    substituted = true;
+    openedHandle = await open(target, flags, ...args);
+    t.mock.method(openedHandle, 'read', () => assert.fail('read from the substituted source'));
+    return openedHandle;
+  });
+  const dispatch = createLinmasDispatcher();
+  await assert.rejects(dispatch('linmas_proof_create', {
+    workspace_root: root, source_path: 'input/scan', bundle_path: 'bundle', confirm_write: true,
+    reviewer: { label: 'Fixture', principal: null }, findings: [], statement: 'Review remains required.'
+  }), { toolCode: 'invalid_path' });
+  assert.equal(substituted, true);
+  assert.equal(openedHandle.fd, -1);
+  await assert.rejects(fs.lstat(path.join(root, 'bundle')), { code: 'ENOENT' });
 });
 
 test('checks the listed artifact hash against the exact bytes imported', async () => {

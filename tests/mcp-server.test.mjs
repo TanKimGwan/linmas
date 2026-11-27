@@ -601,17 +601,55 @@ test('proof create requires explicit write confirmation and verifies its own res
       statement: 'No action is recorded.',
       confirm_write: false
     };
+    const entries = (await fs.readdir(root)).sort();
     const prepared = await dispatch('linmas_proof_create', args);
     assert.equal(prepared.status, 'prepared');
-    await assert.rejects(fs.lstat(path.join(root, 'new-bundle')));
+    assert.deepEqual((await fs.readdir(root)).sort(), entries);
     const executed = await dispatch('linmas_proof_create', { ...args, confirm_write: true });
     assert.equal(executed.status, 'executed');
     assert.equal(executed.proofOfImpact, 'not_claimed');
     assert.equal(executed.verification.integrity, 'valid');
+    const reopened = await dispatch('linmas_proof_verify', { workspace_root: root, bundle_path: 'new-bundle' });
+    assert.equal(reopened.status, 'verified');
+    assert.equal(reopened.verification.manifestSha256, executed.verification.manifestSha256);
     await assert.rejects(dispatch('linmas_proof_create', { ...args, confirm_write: true }), /already exists|WRITE_TARGET_EXISTS/);
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
+});
+
+test('MCP capsule proof checks the source location again after reading the descriptor', async (t) => {
+  const fixture = await setup();
+  t.after(() => fs.rm(fixture, { recursive: true, force: true }));
+  const root = await fs.realpath(fixture);
+  const source = path.join(root, 'before.json');
+  const open = fs.open;
+  const realpath = fs.realpath;
+  let openedHandle;
+  let readBytes = false;
+  t.mock.method(fs, 'realpath', (target) => readBytes && target === source
+    ? Promise.resolve(path.join(root, 'after.json'))
+    : realpath(target));
+  t.mock.method(fs, 'open', async (target, ...args) => {
+    const handle = await open(target, ...args);
+    if (target !== source) return handle;
+    openedHandle = handle;
+    const read = handle.read.bind(handle);
+    t.mock.method(handle, 'read', async (...params) => {
+      const result = await read(...params);
+      readBytes ||= result.bytesRead > 0;
+      return result;
+    });
+    return handle;
+  });
+  const dispatch = createLinmasDispatcher();
+  await assert.rejects(dispatch('linmas_proof_create', {
+    workspace_root: root, source_path: 'before.json', bundle_path: 'bundle', confirm_write: true,
+    reviewer: { label: 'Fixture', principal: null }, findings: [], statement: 'Review remains required.'
+  }), { toolCode: 'invalid_path', message: /changed after inspection/ });
+  assert.equal(readBytes, true);
+  assert.equal(openedHandle.fd, -1);
+  await assert.rejects(fs.lstat(path.join(root, 'bundle')), { code: 'ENOENT' });
 });
 
 test('offline tools classify invalid artifacts and decisions as input or contract failures', async (t) => {
