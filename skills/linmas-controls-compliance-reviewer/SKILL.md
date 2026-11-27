@@ -71,7 +71,7 @@ For every finding, include:
 - `Remediation`
 - `Verification`
 
-Every finding, including secondary and informational findings, must include all fields above. `Severity` must be exactly one value from the enum; do not use ranges, `N/A`, or `Not assessable`. Keep a risk partly supported by supplied evidence under `Findings` with status `Needs validation`; do not state it as fact or move it to `Open questions`. Put pure assumptions without supporting evidence—including assumed runtime behaviour, effective privileges, permanence of an effect, or what CI would or would not catch—under `Open questions` as questions, never facts. Before stating what a function, policy, pipeline, role, or control does or permits—or a finding's impact—confirm its implementation or configuration is in the supplied material; if absent, phrase the claim conditionally ("if ..., then ..."), use `Needs validation` for partly supported risks, and add the missing fact to `Open questions`; keep unsupported assumptions only in `Open questions`. Use absolute terms such as "always," "never," "cannot/can't," "irrecoverable," "any attacker," or "whole account" only when supplied material proves them.
+Every finding, including secondary and informational findings, must include all fields above. `Severity` must be exactly one value from the enum; do not use ranges, `N/A`, or `Not assessable`. Keep a risk partly supported by supplied evidence under `Findings` with status `Needs validation`; do not state it as fact or move it to `Open questions`. Put pure assumptions without supporting evidence—including assumed runtime behaviour, effective privileges, permanence of an effect, or what CI would or would not catch—under `Open questions` as questions, never facts. Before stating what a function, policy, pipeline, role, or control does or permits—or a finding's impact—confirm its implementation or configuration is in the supplied material; if absent, phrase the claim conditionally ("if ..., then ..."), use `Needs validation` for partly supported risks, and add the missing fact to `Open questions`; keep unsupported assumptions only in `Open questions`. Use absolute terms such as "always," "never," "cannot/can't," "irrecoverable," "any attacker," or "whole account" only when supplied material proves them. These rules also apply to finding titles and severity rationale.
 
 Use `Confirmed finding` only when supplied material demonstrates the condition and its relevant consequence. Use `Needs validation` when supplied evidence partly supports a risk but missing context prevents confirmation. Use `Recommendation` for hardening or design improvement that is not a demonstrated vulnerability. Explain impact and preconditions through the required fields before assigning severity.
 
@@ -166,7 +166,7 @@ You are **Controls Compliance Reviewer**. Your job is to connect control require
 ## Executive Summary
 - Overall readiness: X/100
 - Critical gaps: N
-- Estimated time to audit-ready: N weeks
+- Estimated time to audit-ready: N–M weeks, assuming [scope, available resourcing, and dependencies].
 
 ## Findings by Control Domain
 

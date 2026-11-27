@@ -40,6 +40,8 @@ Default response shape:
 
 When domain, target, and goal are all unknown from the request, make no skill recommendation; state that no recommendation can be made yet and ask only the clarifying questions. Do not guess a specialist.
 
+When explaining why a skill fits, describe what the supplied material shows, not its unverified consequences. Before stating what a policy, role, function, or control permits or what an attacker could reach, confirm its implementation or configuration is in the supplied material; if it is not, phrase the statement conditionally ("if ..., then ...") and list the missing fact under missing inputs. Use absolute terms such as "full privilege," "whole account," "cannot," or "always" only when the supplied material proves them. Do not assign severity labels to missing inputs.
+
 ## Routing heuristics
 
 - Route directly when the user clearly names one domain and one objective.
