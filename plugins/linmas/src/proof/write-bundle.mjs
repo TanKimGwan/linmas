@@ -173,6 +173,7 @@ async function claimDestination(target, fsApi) {
   } catch (cause) {
     try { await fsApi.rmdir(target); }
     catch (error) {
+      if (['ENOTDIR', 'ENOTEMPTY', 'EEXIST'].includes(error?.code)) throw inputError('proof bundle destination already exists', error);
       if (error?.code !== 'ENOENT') throw new CleanupError(new AggregateError([cause, error]));
     }
     if (cause?.code === 'ENOENT') throw inputError('proof bundle destination already exists', cause);
@@ -180,8 +181,9 @@ async function claimDestination(target, fsApi) {
   }
 }
 
-// dev+ino+birthtimeNs identify the entry, including across a rename. ctimeNs
-// also checks that an empty destination claim has not changed before the move.
+// dev+ino and stable birthtimeNs identify an entry across a rename. If Linux
+// reports ctime as birthtime, a held handle prevents inode reuse instead.
+// ctimeNs also checks that an empty destination claim has not changed before the move.
 function identity(stat) { return { dev: stat.dev, ino: stat.ino, birthtimeNs: stat.birthtimeNs, ctimeNs: stat.ctimeNs }; }
 
 function sameInode(owned, current) {
@@ -196,13 +198,18 @@ function birthtimeMayBeCtime(stat) {
   return process.platform === 'linux' && stat.birthtimeNs === stat.ctimeNs;
 }
 
-async function pinDirectory(target, checked, fsApi) {
+async function pinDirectory(target, checked, fsApi, onOpenError) {
   // Linux libuv can report 0 or fall back to ctime for an unavailable birthtime.
   // Pin the inode when birthtime is unavailable or can track ctime, which
   // changes on writes and rename. The open handle prevents inode reuse.
   if (process.platform !== 'linux' || (checked.birthtimeNs !== 0n && !birthtimeMayBeCtime(checked))) return;
   const { O_RDONLY, O_DIRECTORY, O_NOFOLLOW } = fs.constants;
-  const handle = await fsApi.open(target, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+  let handle;
+  try { handle = await fsApi.open(target, O_RDONLY | O_DIRECTORY | O_NOFOLLOW); }
+  catch (cause) {
+    if (!onOpenError) throw cause;
+    return onOpenError(cause);
+  }
   try {
     const current = await handle.stat({ bigint: true });
     if (!sameIdentity(checked, current) || checked.ctimeNs !== current.ctimeNs) throw writeError('proof bundle directory changed before it could be pinned');
@@ -236,7 +243,11 @@ async function stillClaimed(target, claim, fsApi) {
 // the move omits ctimeNs because rename may update it.
 async function releaseClaim(target, claim, fsApi, privatePath) {
   if (!await stillClaimed(target, claim, fsApi)) return;
-  const handle = await pinDirectory(target, claim, fsApi).catch((cause) => {
+  const handle = await pinDirectory(target, claim, fsApi, async (cause) => {
+    // Use the same in-place fallback as a failed move aside.
+    if (cause?.code !== 'ENOENT' && await stillClaimed(target, claim, fsApi)) await removeEmptyClaim(target, fsApi);
+    return null;
+  }).catch((cause) => {
     if (cause?.code !== 'ENOENT') throw cause;
     return null;
   });
@@ -256,16 +267,23 @@ async function moveAndReleaseClaim(target, claim, fsApi, privatePath, handle) {
     }
     return;
   }
+  let inspectionError;
   try {
     const stat = await fsApi.lstat(privatePath, { bigint: true });
     if (stat.isDirectory() && sameIdentity(claim, stat, handle) && await removeEmptyClaim(privatePath, fsApi)) return;
   } catch (cause) {
     if (cause?.code === 'ENOENT') return;
-    await putBack(privatePath, target, fsApi);
-    throw cause;
+    inspectionError = cause;
   }
   // Not ours, or no longer empty: put it back without replacing anything.
-  await putBack(privatePath, target, fsApi);
+  try { await putBack(privatePath, target, fsApi); }
+  catch (cause) {
+    // Report the private name unless the entry is known to be gone.
+    try { await fsApi.lstat(privatePath); }
+    catch (error) { if (error?.code === 'ENOENT') throw cause; }
+    throw new CleanupError(cause, path.basename(privatePath));
+  }
+  if (inspectionError) throw inspectionError;
 }
 
 // A plain rename back could replace an empty directory that a third party
@@ -280,28 +298,19 @@ async function putBack(privatePath, target, fsApi) {
   try { stat = await fsApi.lstat(privatePath, { bigint: true }); }
   catch (cause) { if (cause?.code === 'ENOENT') return; throw cause; }
   if (!stat.isDirectory()) {
-    try { await fsApi.link(privatePath, target); }
-    catch (cause) {
-      if (cause?.code === 'EEXIST') throw new CleanupError(cause, path.basename(privatePath));
-      throw cause;
-    }
+    await fsApi.link(privatePath, target);
     // link can update ctime. Use the new link as the identity reference when
     // birthtime could have changed with it.
     const linked = birthtimeMayBeCtime(stat) ? await fsApi.lstat(target, { bigint: true }) : stat;
     if (!sameIdentity(stat, linked) &&
         !(sameInode(stat, linked) && birthtimeMayBeCtime(linked) && linked.nlink === stat.nlink + 1n)) {
-      throw new CleanupError(undefined, path.basename(privatePath));
+      throw writeError('proof bundle release entry changed during put-back');
     }
     await removeOwned(privatePath, identity(linked), fsApi, 'release entry', (entry) => fsApi.unlink(entry));
     return;
   }
-  let claim;
-  try { claim = await claimDestination(target, fsApi); }
-  catch (cause) {
-    if (cause.cause?.code === 'EEXIST') throw new CleanupError(cause, path.basename(privatePath));
-    throw cause;
-  }
-  if (!await stillClaimed(target, claim, fsApi)) throw new CleanupError(undefined, path.basename(privatePath));
+  const claim = await claimDestination(target, fsApi);
+  if (!await stillClaimed(target, claim, fsApi)) throw writeError('proof bundle destination claim changed during put-back');
   try { await fsApi.rename(privatePath, target); }
   catch (cause) {
     if (await stillClaimed(target, claim, fsApi)) await removeEmptyClaim(target, fsApi);

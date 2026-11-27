@@ -199,6 +199,26 @@ test('T12 A a directory that replaces the claimed destination is neither overwri
   assert.deepEqual(await leftovers(root), []);
 });
 
+test('a file that replaces the destination before claim lstat is preserved and rejected as already existing', { skip }, async (t) => {
+  const { root, source, receipt } = await fixture(t);
+  const destination = path.join(root, 'bundle');
+  const fsApi = {
+    ...fs,
+    async lstat(target, options) {
+      if (target === destination && options?.bigint) {
+        await fs.rmdir(target);
+        await fs.writeFile(target, 'other data');
+      }
+      return fs.lstat(target, options);
+    }
+  };
+  await assert.rejects(writeProofBundle(destination, source, receipt, { fsApi }), {
+    category: 'input', exitCode: 2, message: 'proof bundle destination already exists'
+  });
+  assert.equal(await fs.readFile(destination, 'utf8'), 'other data');
+  assert.deepEqual(await leftovers(root), []);
+});
+
 test('T12 A a failed move releases the claim and leaves no staging, lock, or partial bundle', { skip }, async (t) => {
   const { root, source, receipt } = await fixture(t);
   const destination = path.join(root, 'bundle');
@@ -206,6 +226,32 @@ test('T12 A a failed move releases the claim and leaves no staging, lock, or par
   await assert.rejects(writeProofBundle(destination, source, receipt, { fsApi }), /proof bundle could not be written: synthetic rename failure/);
   await assert.rejects(fs.lstat(destination), { code: 'ENOENT' });
   assert.deepEqual(await leftovers(root), []);
+});
+
+test('a failed publish still releases the claim when opening it fails with EMFILE', { skip: process.platform !== 'linux' }, async (t) => {
+  const { root, source, receipt } = await fixture(t);
+  const destination = path.join(root, 'bundle');
+  const fsApi = failingMoveFs(destination);
+  fsApi.lstat = async (target, options) => {
+    const stat = await fs.lstat(target, options);
+    if (target === destination && options?.bigint) stat.birthtimeNs = stat.ctimeNs;
+    return stat;
+  };
+  let pinAttempts = 0;
+  fsApi.open = async (target, ...args) => {
+    if (target === destination) {
+      pinAttempts++;
+      throw Object.assign(new Error('synthetic open failure'), { code: 'EMFILE' });
+    }
+    return fs.open(target, ...args);
+  };
+  await assert.rejects(writeProofBundle(destination, source, receipt, { fsApi }), {
+    category: 'write', exitCode: 2, message: 'proof bundle could not be written: synthetic rename failure'
+  });
+  assert.equal(pinAttempts, 1);
+  await assert.rejects(fs.lstat(destination), { code: 'ENOENT' });
+  assert.deepEqual(await leftovers(root), []);
+  assert.equal((await writeProofBundle(destination, source, receipt)).path, destination);
 });
 
 test('T12 A cancellation between the claim and the move leaves nothing behind', { skip }, async (t) => {
@@ -488,30 +534,33 @@ test('put-back reports the private release name if its own claim is replaced', {
   assert.equal(await fs.readFile(path.join(root, releaseName, 'foreign.txt'), 'utf8'), 'preserve');
 });
 
-test('T13 B a failed put-back removes its own empty claim and keeps the entry under the private name', { skip }, async (t) => {
-  const { root, source, receipt } = await fixture(t);
-  const destination = path.join(root, 'bundle');
-  let wrote = false;
-  const fsApi = failingMoveFs(destination, {
-    async rename(from, to) {
-      if (to === destination && from.endsWith('.release')) throw Object.assign(new Error('synthetic put-back failure'), { code: 'EIO' });
-      return fs.rename(from, to);
-    },
-    async rmdir(target) {
-      if (!wrote && target.endsWith('.release')) {
-        wrote = true;
-        await fs.writeFile(path.join(target, 'theirs.txt'), 'other data');
+for (const removalCode of ['ENOTEMPTY', 'EIO']) {
+  test(`a put-back rename failure after rmdir ${removalCode} reports the private release name`, { skip }, async (t) => {
+    const { root, source, receipt } = await fixture(t);
+    const destination = path.join(root, 'bundle');
+    const releaseName = '.bundle.fixture.release';
+    const releasePath = path.join(root, releaseName);
+    const fsApi = failingMoveFs(destination, {
+      async rename(from, to) {
+        if (from === releasePath && to === destination) throw Object.assign(new Error('synthetic put-back failure'), { code: 'EIO' });
+        return fs.rename(from, to);
+      },
+      async rmdir(target) {
+        if (target === releasePath) {
+          await fs.writeFile(path.join(target, 'theirs.txt'), 'other data');
+          if (removalCode === 'EIO') throw Object.assign(new Error('synthetic cleanup failure'), { code: 'EIO' });
+        }
+        return fs.rmdir(target);
       }
-      return fs.rmdir(target);
-    }
+    });
+    await assert.rejects(writeProofBundle(destination, source, receipt, { fsApi, randomId: () => 'fixture' }), {
+      category: 'write', exitCode: 2, message: `proof bundle could not be written: cleanup failed (${releaseName})`
+    });
+    await assert.rejects(fs.lstat(destination), { code: 'ENOENT' });
+    assert.deepEqual(await leftovers(root), [releaseName]);
+    assert.equal(await fs.readFile(path.join(releasePath, 'theirs.txt'), 'utf8'), 'other data');
   });
-  await assert.rejects(writeProofBundle(destination, source, receipt, { fsApi }), /could not be written/);
-  assert.equal(wrote, true);
-  await assert.rejects(fs.lstat(destination), { code: 'ENOENT' });
-  const kept = await leftovers(root);
-  assert.equal(kept.length, 1);
-  assert.deepEqual(await fs.readdir(path.join(root, kept[0])), ['theirs.txt']);
-});
+}
 
 test('T13 round 2 B a swapped-in file is not put back over a third-party file at the destination', { skip }, async (t) => {
   const { root, source, receipt } = await fixture(t);
