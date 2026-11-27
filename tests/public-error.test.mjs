@@ -152,4 +152,11 @@ test('published MCP mapping table matches the public error contract', () => {
       assert.deepEqual({ code: value.code, message: value.message, stage: value.stage }, { code, message, stage });
     }
   }
+  const specialCase = toPublicReviewError({
+    toolCode: 'contract_violation', reasonCode: 'SEALED_CODEX_SCAN_INVALID', field: 'source_path'
+  });
+  const line = docs.split('\n').find((entry) => entry.includes(`\`${specialCase.reasonCode}\``));
+  for (const value of [specialCase.code, specialCase.message, specialCase.stage, specialCase.field]) {
+    assert.ok(line?.includes(value), `Missing sealed scan error contract detail: ${value}`);
+  }
 });

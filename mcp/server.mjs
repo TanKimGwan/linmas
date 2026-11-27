@@ -51,6 +51,7 @@ const PROVIDER_IDS = Object.freeze(['claude', 'codex']);
 const PROTOCOL_VERSION = '2025-11-25';
 const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BROAD_ROOTS = new Set(['/home', '/tmp', '/var', '/etc', '/usr', '/opt']);
+const PROOF_PATH_ACCESS_CODES = new Set(['EACCES', 'EPERM', 'ENOENT', 'ENOTDIR', 'EISDIR', 'ELOOP', 'EIO', 'ESTALE', 'ENAMETOOLONG']);
 
 const TOOL_DEFINITIONS = Object.freeze([
   {
@@ -611,6 +612,8 @@ async function proofCreate(args, signal) {
     try {
       source = await awaitWithAbort(signal, () => loadCodexSecurityEvidence(sourcePath));
     } catch (cause) {
+      const accessError = cause instanceof ProofError && cause.category === 'input' ? cause.cause : cause;
+      if (PROOF_PATH_ACCESS_CODES.has(accessError?.code)) throw toolError('invalid_path', 'proof source directory could not be read', cause);
       if (!(cause instanceof ProofError)) throw cause;
       throw toolError('contract_violation', `proof source directory must be a valid sealed Codex Security scan: ${cause.message}`, cause, {
         reasonCode: 'SEALED_CODEX_SCAN_INVALID', field: 'source_path'
@@ -642,17 +645,15 @@ async function proofCreate(args, signal) {
   } catch (cause) { throw toolError('invalid_input', 'proof decision receipt is invalid', cause); }
   throwIfAborted(signal);
   let created;
+  let verified;
   try {
-    throwIfAborted(signal);
     created = await writeProofBundle(destination, source, receipt, { signal });
+    verified = await awaitWithAbort(signal, () => verifyProofBundle(created.path));
     throwIfAborted(signal);
   } catch (error) {
-    if (signal?.aborted && created?.path) await fs.rm(created.path, { recursive: true, force: true }).catch(() => {});
+    if (created?.path) await fs.rm(created.path, { recursive: true, force: true }).catch(() => {});
     throw error;
   }
-  throwIfAborted(signal);
-  const verified = await awaitWithAbort(signal, () => verifyProofBundle(created.path));
-  throwIfAborted(signal);
   return {
     status: 'executed',
     operation: 'proof_create',
@@ -940,7 +941,13 @@ async function assertBoundedTree(target, maxBytes, label, state = { bytes: 0, en
     return stat;
   }
   if (!stat.isDirectory()) throw toolError('invalid_path', `${label} contains a non-regular entry`);
-  for (const entry of await fs.readdir(target, { withFileTypes: true })) {
+  let entries;
+  try { entries = await fs.readdir(target, { withFileTypes: true }); }
+  catch (cause) {
+    if (PROOF_PATH_ACCESS_CODES.has(cause?.code)) throw toolError('invalid_path', `${label} could not be listed`, cause);
+    throw cause;
+  }
+  for (const entry of entries) {
     await assertBoundedTree(path.join(target, entry.name), maxBytes, label, state);
   }
   return stat;

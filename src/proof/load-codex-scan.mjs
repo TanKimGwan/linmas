@@ -5,13 +5,15 @@ import { ProofError } from './errors.mjs';
 import { MAX_PROOF_TEXT } from './constants.mjs';
 
 const MAX_JSON_BYTES = 32 * 1024 * 1024;
-const MAX_TOTAL_ARTIFACT_BYTES = 512 * 1024 * 1024;
 
 export async function loadCodexSecurityEvidence(scanPath, { fsApi = fs } = {}) {
   const root = path.resolve(scanPath);
   const rootStat = await safeLstat(root, fsApi, 'Codex scan root');
   if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) throw inputError('Codex scan source must be a regular directory');
-  const manifestBytes = await readJsonFile(root, 'scan-manifest.json', fsApi);
+  const manifestBytes = await readJsonFile(root, 'scan-manifest.json', fsApi).catch((cause) => {
+    if (cause instanceof ProofError && cause.cause?.code === 'ENOENT') throw contractError('scan-manifest.json is required', cause);
+    throw cause;
+  });
   const manifest = parseJson(manifestBytes, 'scan-manifest.json');
   validateManifest(manifest);
   const findingsBytes = await readJsonFile(root, manifest.scan.findingsRef, fsApi);
@@ -20,11 +22,9 @@ export async function loadCodexSecurityEvidence(scanPath, { fsApi = fs } = {}) {
   const coverage = parseJson(coverageBytes, 'coverage.json');
   validateFindings(findings, manifest.scan.id);
   validateCoverage(coverage, manifest.scan.id);
-  let total = 0;
   for (const artifact of manifest.scan.artifacts) {
-    const bytes = await hashArtifact(root, artifact.path, artifact.sha256, fsApi);
-    total += bytes;
-    if (total > MAX_TOTAL_ARTIFACT_BYTES) throw contractError(`Codex scan artifacts exceed ${MAX_TOTAL_ARTIFACT_BYTES} bytes`);
+    const bytes = artifact.path === manifest.scan.findingsRef ? findingsBytes : coverageBytes;
+    if (sha256(bytes) !== artifact.sha256) throw contractError(`Codex artifact hash mismatch: ${artifact.path}`);
   }
   return {
     kind: 'codex-security-scan',
@@ -58,7 +58,9 @@ function validateManifest(value) {
   string(value.scan.producer.name, 'scan.producer.name');
   string(value.scan.producer.version, 'scan.producer.version');
   if (value.scan.status !== 'completed') throw contractError('Codex scan is not completed');
-  for (const field of ['startedAt', 'completedAt', 'sealedAt']) if (Number.isNaN(Date.parse(value.scan[field]))) throw contractError(`scan.${field} is invalid`);
+  for (const field of ['startedAt', 'completedAt', 'sealedAt']) {
+    if (typeof value.scan[field] !== 'string' || Number.isNaN(Date.parse(value.scan[field]))) throw contractError(`scan.${field} is invalid`);
+  }
   if (value.scan.coverageRef !== 'coverage.json' || value.scan.findingsRef !== 'findings.json') throw contractError('Codex scan references must use canonical filenames');
   if (!Array.isArray(value.scan.artifacts) || value.scan.artifacts.length === 0) throw contractError('scan.artifacts must be a non-empty array');
   const paths = new Set();
@@ -99,19 +101,6 @@ function validateCoverage(value, scanId) {
   if (!Array.isArray(value.surfaces) || !Array.isArray(value.deferred)) throw contractError('Codex coverage surfaces/deferred are invalid');
 }
 
-async function hashArtifact(root, relativePath, expected, fsApi) {
-  await assertNoSymlinkPath(root, relativePath, fsApi);
-  const target = path.join(root, ...relativePath.split('/'));
-  const stat = await safeLstat(target, fsApi, `Codex artifact ${relativePath}`);
-  if (stat.isSymbolicLink() || !stat.isFile()) throw contractError(`Codex artifact is not a regular file: ${relativePath}`);
-  const hash = createHash('sha256');
-  let total = 0;
-  const stream = fsApi.createReadStream ? fsApi.createReadStream(target) : (await import('node:fs')).createReadStream(target);
-  for await (const chunk of stream) { total += chunk.byteLength; hash.update(chunk); }
-  if (hash.digest('hex') !== expected) throw contractError(`Codex artifact hash mismatch: ${relativePath}`);
-  return total;
-}
-
 async function readJsonFile(root, relativePath, fsApi) {
   if (!safeRelativePath(relativePath)) throw contractError(`unsafe Codex JSON path: ${relativePath}`);
   await assertNoSymlinkPath(root, relativePath, fsApi);
@@ -119,7 +108,9 @@ async function readJsonFile(root, relativePath, fsApi) {
   const stat = await safeLstat(target, fsApi, relativePath);
   if (stat.isSymbolicLink() || !stat.isFile()) throw contractError(`${relativePath} must be a regular file`);
   if (stat.size > MAX_JSON_BYTES) throw contractError(`${relativePath} exceeds ${MAX_JSON_BYTES} bytes`);
-  return fsApi.readFile(target);
+  const bytes = await fsApi.readFile(target);
+  if (bytes.byteLength > MAX_JSON_BYTES) throw contractError(`${relativePath} exceeds ${MAX_JSON_BYTES} bytes`);
+  return bytes;
 }
 
 function parseJson(bytes, label) { try { return JSON.parse(bytes.toString('utf8')); } catch (cause) { throw contractError(`${label} contains invalid JSON`, cause); } }

@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { createStdioServer, MAX_PROOF_TREE_BYTES } from '../mcp/server.mjs';
+import { createLinmasDispatcher, createStdioServer, MAX_PROOF_TREE_BYTES } from '../mcp/server.mjs';
 import { loadCodexSecurityEvidence } from '../src/proof/load-codex-scan.mjs';
 import { buildDecisionReceipt } from '../src/proof/validate-receipt.mjs';
 import { runProof } from '../src/proof/run-proof.mjs';
@@ -52,7 +52,7 @@ async function makeScan(root) {
 test('imports a sealed Codex Security scan and verifies the resulting proof bundle', async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'linmas-codex-scan-'));
   try {
-    const { scanRoot } = await makeScan(root);
+    const { scanRoot, manifestBytes } = await makeScan(root);
     const source = await loadCodexSecurityEvidence(scanRoot);
     assert.equal(source.kind, 'codex-security-scan');
     assert.equal(source.findings[0].id, 'csf_0123456789abcdef01234567');
@@ -66,6 +66,16 @@ test('imports a sealed Codex Security scan and verifies the resulting proof bund
     const verified = await verifyProofBundle(bundle);
     assert.equal(verified.integrity, 'valid');
     assert.equal(verified.source.kind, 'codex-security-scan');
+
+    const manifest = JSON.parse(manifestBytes);
+    manifest.scan.sealedAt = [manifest.scan.sealedAt];
+    const invalidManifestBytes = Buffer.from(JSON.stringify(manifest));
+    source.evidenceFiles[0].bytes = invalidManifestBytes;
+    source.sourceSha256 = digest(invalidManifestBytes);
+    receipt.subject.sha256 = source.sourceSha256;
+    const invalidBundle = path.join(root, 'invalid-bundle');
+    await writeProofBundle(invalidBundle, source, receipt);
+    await assert.rejects(verifyProofBundle(invalidBundle), /sealedAt is invalid/);
   } finally { await fs.rm(root, { recursive: true, force: true }); }
 });
 
@@ -76,7 +86,12 @@ test('MCP proof create accepts only confined, bounded and sealed scan directorie
   await fs.mkdir(root);
   const { scanRoot, manifestBytes } = await makeScan(root);
   await makeScan(parent);
-  const server = createStdioServer();
+  const dispatch = createLinmasDispatcher();
+  let internalError;
+  const server = createStdioServer({ dispatcher: async (...args) => {
+    try { return await dispatch(...args); }
+    catch (error) { internalError = error; throw error; }
+  } });
   const create = async (sourcePath, bundlePath, confirmWrite = true) => {
     const response = await server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: {
       name: 'linmas_proof_create', arguments: {
@@ -86,12 +101,25 @@ test('MCP proof create accepts only confined, bounded and sealed scan directorie
         statement: 'Review remains required.'
       }
     } });
-    return response.result.structuredContent;
+    return response.result;
+  };
+  const reject = async (sourcePath, code, { confirmWrite = true, reasonCode, internalMessage } = {}) => {
+    const result = await create(sourcePath, 'rejected', confirmWrite);
+    await assert.rejects(fs.lstat(path.join(root, 'rejected')), { code: 'ENOENT' });
+    const { error } = result.structuredContent;
+    assert.equal(result.isError, true, sourcePath);
+    assert.equal(error.code, code, sourcePath);
+    if (reasonCode) {
+      assert.equal(error.reasonCode, reasonCode);
+      assert.match(error.message, /valid sealed Codex Security scan/);
+      assert.doesNotMatch(JSON.stringify(result), /sealedAt|hash mismatch/i);
+    }
+    if (internalMessage) assert.match(internalError.message, internalMessage);
   };
 
-  assert.equal((await create('scan', 'bundle', false)).status, 'prepared');
+  assert.equal((await create('scan', 'bundle', false)).structuredContent.status, 'prepared');
   await assert.rejects(fs.lstat(path.join(root, 'bundle')), { code: 'ENOENT' });
-  const executed = await create('scan', 'bundle');
+  const { structuredContent: executed } = await create('scan', 'bundle');
   assert.equal(executed.status, 'executed');
   assert.equal(executed.verification.integrity, 'valid');
   const verified = await verifyProofBundle(path.join(root, 'bundle'));
@@ -104,39 +132,72 @@ test('MCP proof create accepts only confined, bounded and sealed scan directorie
   const extraLink = path.join(scanRoot, 'unlisted-link');
   await fs.symlink(path.join(parent, 'scan'), extraLink, dirLinkType);
   for (const sourcePath of ['scan-link', 'outside-link/scan', 'scan', '../scan', path.join(parent, 'scan')]) {
-    assert.equal((await create(sourcePath, 'rejected')).error?.code, 'INVALID_PATH', sourcePath);
+    await reject(sourcePath, 'INVALID_PATH');
   }
   await fs.unlink(extraLink);
 
   const extraFile = path.join(scanRoot, 'unlisted-file');
   await fs.writeFile(extraFile, '');
   await fs.truncate(extraFile, MAX_PROOF_TREE_BYTES + 1);
-  assert.equal((await create('scan', 'rejected')).error?.code, 'INPUT_TOO_LARGE');
+  await reject('scan', 'INPUT_TOO_LARGE');
   await fs.unlink(extraFile);
 
   const manifestPath = path.join(scanRoot, 'scan-manifest.json');
+  await t.test('unreadable scan entries use INVALID_PATH', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async () => {
+    const unreadable = path.join(scanRoot, 'unlisted-directory');
+    await fs.mkdir(unreadable);
+    try {
+      await fs.chmod(unreadable, 0o000);
+      await reject('scan', 'INVALID_PATH');
+    } finally {
+      await fs.chmod(unreadable, 0o700);
+      await fs.rmdir(unreadable);
+    }
+    try {
+      await fs.chmod(manifestPath, 0o000);
+      await reject('scan', 'INVALID_PATH');
+    } finally { await fs.chmod(manifestPath, 0o600); }
+  });
+
+  await t.test('failed post-write verification removes the bundle', async (t) => {
+    const readFile = fs.readFile;
+    const bundleManifest = path.join(await fs.realpath(root), 'rejected', 'manifest.json');
+    t.mock.method(fs, 'readFile', (target, ...args) => target === bundleManifest
+      ? Promise.resolve(Buffer.from('{'))
+      : readFile(target, ...args));
+    await reject('scan', 'CONTRACT_VIOLATION', { internalMessage: /manifest contains invalid JSON/ });
+  });
+
+  const reasonCode = 'SEALED_CODEX_SCAN_INVALID';
+  await fs.mkdir(path.join(root, 'plain'));
+  await reject('plain', 'CONTRACT_VIOLATION', { reasonCode });
+
   const manifest = JSON.parse(manifestBytes);
+  const sealedAt = manifest.scan.sealedAt;
   delete manifest.scan.sealedAt;
   await fs.writeFile(manifestPath, JSON.stringify(manifest));
   for (const confirmWrite of [false, true]) {
-    const { error } = await create('scan', 'rejected', confirmWrite);
-    assert.equal(error?.code, 'CONTRACT_VIOLATION');
-    assert.match(error.message, /valid sealed Codex Security scan/);
+    await reject('scan', 'CONTRACT_VIOLATION', { confirmWrite, reasonCode, internalMessage: /sealedAt is required/ });
   }
+  manifest.scan.sealedAt = [sealedAt];
+  await fs.writeFile(manifestPath, JSON.stringify(manifest));
+  await reject('scan', 'CONTRACT_VIOLATION', { reasonCode });
   await fs.writeFile(manifestPath, manifestBytes);
   await fs.appendFile(path.join(scanRoot, 'findings.json'), '\n');
-  assert.equal((await create('scan', 'rejected')).error?.reasonCode, 'SEALED_CODEX_SCAN_INVALID');
-  await assert.rejects(fs.lstat(path.join(root, 'rejected')), { code: 'ENOENT' });
+  await reject('scan', 'CONTRACT_VIOLATION', { reasonCode, internalMessage: /hash mismatch/ });
 });
 
-test('rejects a Codex scan when a listed artifact hash changes', async () => {
+test('checks the listed artifact hash against the exact bytes imported', async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'linmas-codex-scan-'));
   try {
     const { scanRoot } = await makeScan(root);
-    const changed = JSON.parse(await fs.readFile(path.join(scanRoot, 'findings.json'), 'utf8'));
-    changed.findings[0].summary = 'tampered';
-    await fs.writeFile(path.join(scanRoot, 'findings.json'), `${JSON.stringify(changed, null, 2)}\n`);
-    await assert.rejects(loadCodexSecurityEvidence(scanRoot), /hash mismatch/i);
+    for (const name of ['findings.json', 'coverage.json']) {
+      const fsApi = { ...fs, async readFile(target) {
+        const bytes = await fs.readFile(target);
+        return target === path.join(scanRoot, name) ? Buffer.concat([bytes, Buffer.from('\n')]) : bytes;
+      } };
+      await assert.rejects(loadCodexSecurityEvidence(scanRoot, { fsApi }), /hash mismatch/i);
+    }
   } finally { await fs.rm(root, { recursive: true, force: true }); }
 });
 
