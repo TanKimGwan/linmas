@@ -289,6 +289,33 @@ for (const status of [126, 127]) {
   });
 }
 
+for (const code of ['ENOEXEC', 'EACCES', 'ENOENT']) {
+  test(`a spawn failure (${code}) after a failed registration keeps the record and runtime`, POSIX, async (t) => {
+    let data;
+    data = fixture(t, 'project', { runner() {
+      return data.calls.length === 1 ? { status: 1 } : { status: null, error: { code } };
+    } });
+    const failed = await data.install('--yes');
+    assert.equal(failed.code, 1);
+    assert.match(failed.stderr, /MCP was not registered. The runtime and record were retained/);
+    const record = data.manifest().claudeMcp;
+    assert.equal(record.registered, false);
+    assert.equal(Object.hasOwn(record, 'verificationPending'), false);
+    const retry = await data.install('--yes');
+    if (code === 'ENOENT') {
+      assert.equal(retry.code, 0, retry.stderr);
+      assert.match(retry.stderr, /claude binary.*was not found/);
+      assert.deepEqual(data.manifest().claudeMcp, record);
+    } else {
+      assert.equal(retry.code, 1);
+      assert.match(retry.stderr, /could not verify registration/);
+      assert.deepEqual(data.manifest().claudeMcp, { ...record, verificationPending: true });
+    }
+    assert.equal(fs.existsSync(data.serverPath), true);
+    assert.deepEqual(data.calls, ['add-json', 'add-json']);
+  });
+}
+
 test('a shebang-less shell wrapper for claude is executed, not treated as missing', POSIX, async (t) => {
   const data = fixture(t, 'global', { useSpawn: true });
   fs.writeFileSync(data.binaryPath, 'exit 3\n', { mode: 0o700 });

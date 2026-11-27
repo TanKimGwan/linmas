@@ -153,6 +153,8 @@ The native MCP server exposes exactly seven tools:
 
 After `linmas_review_execute` returns, pass `reviewReference.handle` as `review_handle` and `reviewReference.capsuleDigest` as `capsule_digest` to `linmas_review_decide`. Do not send a caller-supplied `review_result`; the decision flow uses the bound process-local reference and exact digest.
 
+From this source checkout, `linmas_proof_create` accepts either a capsule file or a sealed Codex Security scan directory as `source_path`. Once it starts writing the bundle, the call can exceed `timeout_ms`. See the [MCP error contract](mcp/ERRORS.md) for its limits and error codes.
+
 To refresh an existing marketplace installation that follows a moving ref such
 as `main`, run:
 
@@ -215,7 +217,7 @@ From this source checkout and in the next release, the Claude Code installer pre
 
 Rerun `linmas install` to refresh an outdated runtime at the same registered path when Linmas still owns the copy and its content is unchanged. Restart Claude Code sessions after a refresh. Claude Code starts the server with `node` from its PATH. Linmas preserves modified or replaced runtimes and prints recovery steps.
 
-If `claude` is not on PATH, or the command cannot be started (the operating system refuses to execute it, or it exits with status 126 or 127), a first-time setup installs the skills only, keeps no MCP runtime or record, and exits 0. Rerun `linmas install` once Claude Code works. If a Linmas MCP record already exists, Linmas preserves it and its runtime; when `claude` is not on PATH, that install still exits 0. Any other failure after you confirm registration exits non-zero. A `linmas` entry found in another Claude user configuration file (`.config.json` or another `.claude*.json`) blocks global setup, doctor confirmation and cleanup until you resolve it. An entry you register independently has no Linmas install ID and stays user-owned. Linmas cleans up its registration and runtime when the last managed Claude skill in the scope is removed. Claude Code removes MCP entries by name, so keep other processes from changing the Claude configuration during uninstall. Use `linmas doctor --scope project|global` to check the entry and runtime.
+On a first-time setup, if no executable `claude` is on PATH, or `claude` cannot be started (the spawn fails with `ENOENT`, `ENOEXEC`, or `EACCES`) or exits with status 126 or 127 without changing the Claude configuration, the install keeps the skills, leaves no MCP runtime or record, and exits 0. Rerun `linmas install` once Claude Code works. If a Linmas MCP record and its runtime already exist, the install exits 0 and keeps both only when `claude` is not found: no executable `claude` is on PATH, or the spawn fails with `ENOENT`. Any other failure after you confirm registration exits non-zero, including `ENOEXEC`, `EACCES`, or status 126 or 127; the record and runtime are kept. A `linmas` entry found in another Claude user configuration file (`.config.json` or another `.claude*.json`) blocks global setup, doctor confirmation and cleanup until you resolve it. An entry you register independently has no Linmas install ID and stays user-owned. Linmas cleans up its registration and runtime when the last managed Claude skill in the scope is removed. Claude Code removes MCP entries by name, so keep other processes from changing the Claude configuration during uninstall. Use `linmas doctor --scope project|global` to check the entry and runtime.
 
 Registration and runtime are specific to the machine and checkout path. Add `.agents/linmas-mcp` and `.agents/.linmas-mcp-*` to the project's `.gitignore`. Keep the `linmas` entry in `.mcp.json` out of commits. Uninstall before moving a project and reinstall per checkout. After uninstall, Claude Code may leave an empty `mcpServers` object in `.mcp.json`.
 
@@ -263,7 +265,7 @@ npx --yes skills@1.7.6 remove linmas-secure-code-reviewer --agent claude-code --
 
 The repository argument follows its default remote ref; the version pin applies to the CLI. This route installs skill files only and does not configure Linmas MCP. Use the Codex marketplace path above for the plugin and MCP tools.
 
-Live Claude provider execution is a separate opt-in surface. It requires `ANTHROPIC_API_KEY`, an explicit model through `LINMAS_EVAL_MODEL` or the CLI, and confirmation before the named input leaves the machine. Installing skills does not transmit review data.
+Live Claude provider execution is a separate opt-in surface. It requires `ANTHROPIC_API_KEY`, an explicit model through `LINMAS_EVAL_MODEL` or the CLI, and confirmation before the named input leaves the machine. Installing skills does not transmit review data. In the published 0.9.3 package the Claude provider reports `authMode` as `api-key`, which the capsule validator rejects, so a Claude review that builds a capsule (CLI `--capsule` or MCP `linmas_review_execute`) fails capsule validation after the provider responds. This source checkout reports `apiKey`, which the validator accepts.
 
 ## Use Linmas with Gemini or another AI coding agent
 
@@ -367,7 +369,7 @@ Decide which Linmas specialist should review it first. Explain why, name one alt
 Do not modify files, execute tests, or call a live provider.
 ```
 
-**Expected result:** one best-fit skill, a reason, one relevant alternate, and the next context to collect.
+**Expected result:** one best-fit skill, a reason, one relevant alternate, and the next context to collect. From this source checkout, the router names at most one lead and one alternate, and when the domain, target, and goal are all unknown it makes no recommendation and asks clarifying questions instead.
 
 ### 2. Secure Code Reviewer
 
@@ -380,7 +382,7 @@ Use `linmas:linmas-secure-code-reviewer`.
 
 Authorized scope: the attached `user-route.diff` only.
 Review the data flow from the HTTP parameter to the database query, including injection, authorization, error handling, and data minimization risks.
-Return Scope and assumptions, Findings with evidence and severity, Recommended deterministic checks, and Safety boundary. Separate Confirmed finding, Needs validation, and Recommendation. Do not exploit the endpoint or modify the patch.
+Return Scope and assumptions, Findings with evidence and severity, Open questions, Recommended deterministic checks, and Safety boundary. Separate Confirmed finding, Needs validation, and Recommendation. Do not exploit the endpoint or modify the patch.
 ```
 
 **Expected result:** evidence-linked findings, practical remediation, and tests that can verify the fix.

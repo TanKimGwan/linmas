@@ -585,7 +585,6 @@ export function installClaudeMcp(target, sourceRoot, preview, runner, hasClaudeS
       if (record.registered) saveRecord({ ...record, registered: false });
       return 'missing-cli';
     }
-    const wasRegistered = record.registered;
     const wasPending = record.verificationPending;
     if (!wasPending) saveRecord({ ...record, registered: false, verificationPending: true });
     anchor.assertCurrent();
@@ -615,7 +614,7 @@ export function installClaudeMcp(target, sourceRoot, preview, runner, hasClaudeS
       save(next);
       return 'missing-cli';
     }
-    const missingCli = failedToStart && (errorCode === 'ENOENT' || (!wasRegistered && !wasPending));
+    const missingCli = failedToStart && errorCode === 'ENOENT';
     if (missingCli && wasPending) return 'missing-cli';
     if (wasPending || result.status === 0 || result.signal || (result.error && !missingCli)) return 'verification-failed';
     const { verificationPending, ...failed } = record;

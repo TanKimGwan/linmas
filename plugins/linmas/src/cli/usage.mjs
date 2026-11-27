@@ -8,7 +8,7 @@ Commands:
   onboard                                 Inspect host and Codex account capabilities.
   doctor                                  Diagnose managed installations and duplicates.
   install <skill>                         Install one canonical skill; add --dry-run to preflight.
-                                          Claude Code MCP is offered for user and project installs.
+                                          For Claude Code, MCP registration is offered in global or project scope.
                                           Use --no-mcp to install skills only.
   uninstall <skill>                       Remove a Linmas-managed skill.
   review ...                              Prepare locally (no review is run), or run an explicit

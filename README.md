@@ -43,6 +43,17 @@ linmas --version
 
 Node.js 24 or newer is required. Claude Code MCP registration is available from this source checkout and the next release. The published linmas@0.9.3 installer installs skills only. Codex MCP is installed through the marketplace path. Human review remains required. This release was verified offline and does not establish live provider or production runtime behavior. See [managed skill installation](#install-managed-skills) and the [0.9.0 plugin upgrade guidance](https://github.com/TanKimGwan/linmas/blob/main/releases/0.9.0.md).
 
+### Unreleased changes after 0.9.3
+
+These changes are in this source checkout, not in the published `linmas@0.9.3` package:
+
+- Claude Code MCP registration in `linmas install`; `--no-mcp` skips it.
+- MCP `linmas_proof_create` accepts a sealed Codex Security scan directory ([errors](mcp/ERRORS.md)).
+- Claude provider capsules validate: `authMode` is now `apiKey`, not `api-key`.
+- Proof tools reject a workspace, destination parent, or proof directory reporting inode 0.
+- Specialist skills add `Open questions` and a pending-disposition line; the router can decline.
+- A held scope lock error names the lock path.
+
 ## Try it in 60 seconds
 
 From a clone of this repository, with Node.js 24 or newer:
@@ -216,6 +227,8 @@ When `--allowed-signers` is supplied, verification requires a valid signature fr
 - If cleanup finds that the claimed destination was swapped for someone else's entry while the destination is occupied again, it leaves that entry under a hidden `.<name>.<id>.release` name next to the destination instead of deleting it or replacing the new occupant.
 - On Windows the writer skips the claim and relies on rename never replacing an existing directory; this path has not been tested on Windows.
 
+From this source checkout, `proof create` (CLI and MCP) rejects a destination parent whose filesystem reports inode 0, because the writer cannot establish identity there. The MCP proof tools also reject a workspace root or proof directory that reports inode 0.
+
 Proof bundles are evidence summaries, not approvals, certifications, or proof that software is secure. Human review remains required.
 
 ## Compare before and after
@@ -302,7 +315,7 @@ Installation hosts and execution providers are independent:
 | Installation hosts | Claude Code and Codex managed skill directories |
 | Execution providers | Claude and Codex provider-native configuration |
 
-Credentials are never stored in an installation manifest. Live execution is opt-in. Gemini and other agents are not registered installation hosts or execution providers in version 0.9.3. Additional installation hosts remain demand-driven and require testable install/uninstall behavior, safety-boundary parity, and a maintenance owner.
+Credentials are never stored in an installation manifest. Live execution is opt-in. In the published 0.9.3 package the Claude provider reports `authMode` as `api-key`, which the capsule validator rejects, so a Claude review that builds a capsule (CLI `--capsule` or MCP `linmas_review_execute`) fails capsule validation after the provider responds. This source checkout reports `apiKey`, which the validator accepts. Gemini and other agents are not registered installation hosts or execution providers in version 0.9.3. Additional installation hosts remain demand-driven and require testable install/uninstall behavior, safety-boundary parity, and a maintenance owner.
 
 ```bash
 npx linmas list
@@ -322,7 +335,9 @@ The skill files remain useful directly inside compatible coding agents. Each spe
 - **Needs validation** — plausible but missing proof;
 - **Recommendation** — preventive improvement rather than a demonstrated defect.
 
-`linmas-security-domain-router` selects a specialist while preserving scope and authorization. Optional repository policy can shape agent behavior, but it does not automatically filter every agent response. Human review is required.
+From this source checkout (not in the published 0.9.3 package), the ten specialist skills tighten their output contract. These are instructions to the agent; Linmas does not enforce them on agent output. Each skill asks for `Scope and assumptions`, `Findings`, `Open questions`, `Recommended deterministic checks`, and `Safety boundary`, in that order. Every finding must include all contract fields (`Status`, `Severity`, `Evidence`, `Affected surface`, `Preconditions`, `Remediation`, `Verification`) and exactly one `Severity` value: `Critical`, `High`, `Medium`, `Low`, or `Info`. Assumptions without supporting evidence belong under `Open questions` as questions, not in findings as fact. Until a person gives a disposition, every review response must state “Human review disposition is pending.” The official dispositions are A `fix_requested`, B `continue_with_note`, C `manual_review_required`, and D `custom_instruction`. If `linmas_review_decide` or its form is unavailable, the agent must list only these choices and not pick one. The letters A–D are reserved for these dispositions and must not label the agent's own options. The compliance reviewer gives effort as a range with stated assumptions. Exploit-validation plans may contain only steps explicitly within the authorized scope, and no state changes, such as writes, resets, or cleanup, that the scope does not authorize.
+
+`linmas-security-domain-router` recommends a specialist while preserving scope and authorization. It is instructed to name at most one lead skill and one alternate, and, when the domain, target, and goal are all unknown, to make no recommendation and ask clarifying questions instead. Optional repository policy can shape agent behavior, but it does not automatically filter every agent response. Human review is required.
 
 ## Secure code advisor review
 
@@ -377,7 +392,7 @@ node bin/linmas.mjs uninstall --skill linmas-secure-code-reviewer --agent claude
 node bin/linmas.mjs uninstall --skill linmas-secure-code-reviewer --agent claude --scope project --project /path/to/project --yes
 ```
 
-Local edits and files without a valid Linmas ownership record are preserved. Replacing modified or unmanaged skills requires interactive backup confirmation. Install the Codex MCP plugin through its marketplace. See [Native MCP plugin](#native-mcp-plugin).
+Local edits and files without a valid Linmas ownership record are preserved. Replacing modified or unmanaged skills requires interactive backup confirmation. If the scope lock `.agents/.linmas-install.lock` already exists, scoped install and uninstall stop, print the lock path, and tell you to move it aside if no Linmas installer or uninstaller is running in that scope. Install the Codex MCP plugin through its marketplace. See [Native MCP plugin](#native-mcp-plugin).
 
 From this source checkout and in the next release, the Claude Code installer previews the `linmas` stdio server and offers to register it with `claude mcp add-json`. Linmas maps global scope to Claude's `user` scope and project scope to `project`. Setup copies the runtime into a private directory under `.agents` in the selected home or project and registers the absolute path to `.agents/linmas-mcp/mcp/server.mjs`. Project registration writes a machine-specific absolute path to the project's `.mcp.json`. Claude Code may ask you to approve it when you open the project.
 
@@ -385,7 +400,7 @@ From this source checkout and in the next release, the Claude Code installer pre
 
 Rerun `linmas install` to refresh an outdated runtime at the same registered path when Linmas still owns the copy and its content is unchanged. Restart Claude Code sessions after a refresh. Claude Code starts the server with `node` from its PATH. Linmas preserves modified or replaced runtimes and prints recovery steps.
 
-If `claude` is not on PATH, or the command cannot be started (the operating system refuses to execute it, or it exits with status 126 or 127), a first-time setup installs the skills only, keeps no MCP runtime or record, and exits 0. Rerun `linmas install` once Claude Code works. If a Linmas MCP record already exists, Linmas preserves it and its runtime; when `claude` is not on PATH, that install still exits 0. Any other failure after you confirm registration exits non-zero. A `linmas` entry found in another Claude user configuration file (`.config.json` or another `.claude*.json`) blocks global setup, doctor confirmation and cleanup until you resolve it. An entry you register independently has no Linmas install ID and stays user-owned. Linmas cleans up its registration and runtime when the last managed Claude skill in the scope is removed. Claude Code removes MCP entries by name, so keep other processes from changing the Claude configuration during uninstall. Use `linmas doctor --scope project|global` to check the entry and runtime.
+On a first-time setup, if no executable `claude` is on PATH, or `claude` cannot be started (the spawn fails with `ENOENT`, `ENOEXEC`, or `EACCES`) or exits with status 126 or 127 without changing the Claude configuration, the install keeps the skills, leaves no MCP runtime or record, and exits 0. Rerun `linmas install` once Claude Code works. If a Linmas MCP record and its runtime already exist, the install exits 0 and keeps both only when `claude` is not found: no executable `claude` is on PATH, or the spawn fails with `ENOENT`. Any other failure after you confirm registration exits non-zero, including `ENOEXEC`, `EACCES`, or status 126 or 127; the record and runtime are kept. A `linmas` entry found in another Claude user configuration file (`.config.json` or another `.claude*.json`) blocks global setup, doctor confirmation and cleanup until you resolve it. An entry you register independently has no Linmas install ID and stays user-owned. Linmas cleans up its registration and runtime when the last managed Claude skill in the scope is removed. Claude Code removes MCP entries by name, so keep other processes from changing the Claude configuration during uninstall. Use `linmas doctor --scope project|global` to check the entry and runtime.
 
 Registration and runtime are specific to the machine and checkout path. Add `.agents/linmas-mcp` and `.agents/.linmas-mcp-*` to the project's `.gitignore`. Keep the `linmas` entry in `.mcp.json` out of commits. Uninstall before moving a project and reinstall per checkout. After uninstall, Claude Code may leave an empty `mcpServers` object in `.mcp.json`.
 
@@ -504,7 +519,9 @@ The MCP server exposes exactly seven tools:
 | `linmas_proof_create` | Local write only after `confirm_write=true`. |
 | `linmas_review_execute` | Provider transmission only after `confirm_transmission=true`; returns the bound reference needed by `linmas_review_decide`. |
 
-Tool results expose bounded status values such as `prepared`, `verified`, and `executed`, plus `humanReviewRequired=true`; every result remains `needs_human_review`. A prepared result does not call a provider or write output. Offline tools do not transmit data. A provider-backed review transmits only after explicit consent, and a proof bundle is written only after explicit write confirmation. Timeouts cancel provider work and prevent late normalization, policy evaluation, capsule creation, or final output writes.
+Tool results expose bounded status values such as `prepared`, `verified`, and `executed`, plus `humanReviewRequired=true`; every result remains `needs_human_review`. A prepared result does not call a provider or write output. Offline tools do not transmit data. A provider-backed review transmits only after explicit consent, and a proof bundle is written only after explicit write confirmation. Timeouts cancel provider work and prevent late normalization, policy evaluation, capsule creation, or final output writes, with one exception: once `linmas_proof_create` has started writing the bundle, the call waits for in-flight filesystem work and cleanup to settle, so it can return after `timeout_ms`, and a rename already in progress can still publish the bundle.
+
+From this source checkout, `linmas_proof_create` accepts either a capsule file or a sealed Codex Security scan directory as `source_path`. The source tree and the staged bundle must stay within 32 MiB and 4,096 entries, and the staged bundle is verified before it is published. A call without `confirm_write=true` also checks the source, the decision receipt, and the bundle size. An invalid scan returns `CONTRACT_VIOLATION` with reason `SEALED_CODEX_SCAN_INVALID`; other source filesystem errors return `INVALID_PATH`; exceeding a limit returns `INPUT_TOO_LARGE`; cleanup failures return `ARTIFACT_WRITE_FAILED`. The [MCP error contract](mcp/ERRORS.md) lists the full rules.
 
 After `linmas_review_execute` returns, pass `reviewReference.handle` as `review_handle` and `reviewReference.capsuleDigest` as `capsule_digest` to `linmas_review_decide`. Do not send a caller-supplied `review_result`; the decision flow uses the bound process-local reference and exact digest.
 
@@ -531,7 +548,7 @@ The form requires a registered Linmas MCP server and host support for form elici
 | `linmas detect` | Detect supported installation hosts. |
 | `linmas onboard` | Inspect host and Codex account capabilities. |
 | `linmas doctor` | Diagnose managed installations and duplicates. |
-| `linmas install <skill>` | Install one canonical skill; add `--dry-run` to preflight. |
+| `linmas install <skill>` | Install one canonical skill; add `--dry-run` to preflight. From source, Claude Code installs also offer MCP registration; add `--no-mcp` to install skills only. |
 | `linmas uninstall <skill>` | Remove a Linmas-managed skill on supported POSIX filesystems; Windows fails closed before mutation. |
 | `linmas review ...` | Prepare locally (no review is run) or execute an explicit provider review with `--provider`. |
 | `linmas review compare before.json after.json` | Compare two capsules offline. |
