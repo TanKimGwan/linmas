@@ -45,7 +45,7 @@ When explaining why a skill fits, describe what the supplied material shows, not
 ## Routing heuristics
 
 - Route directly when the user clearly names one domain and one objective.
-- Offer one alternate skill when the scope could plausibly shift.
+- Offer one alternate skill when the scope could plausibly shift. Name at most one lead and one alternate; do not mention a third skill.
 - Keep multi-domain requests narrow by identifying the first specialist that should lead.
 - Ask for environment, target, or framework details when those affect skill choice.
 
