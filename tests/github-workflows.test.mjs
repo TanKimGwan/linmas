@@ -8,6 +8,16 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const minimumActionMajors = {
+  'actions/checkout': 7,
+  'actions/setup-node': 7,
+  'actions/upload-artifact': 7,
+  'actions/download-artifact': 8,
+  'actions/attest': 4
+};
+// ponytail: scan single-line YAML keys. Parse YAML if workflows adopt explicit or multiline keys.
+const actionUse = /(?:^[ \t]*(?:-[ \t]+)?|[{,][ \t]*)(?:uses|"uses"|'uses')[ \t]*:[ \t]*(.*)$/gm;
+const pinnedAction = /^(["']?)([\w.-]+\/[\w./-]+)@[\da-fA-F]{40}\1[ \t]+#[ \t]+v(0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)[ \t]*$/;
 const GIT_IGNORE_ENV = {
   PATH: process.env.PATH ?? '/usr/bin:/bin',
   HOME: '/tmp',
@@ -47,6 +57,11 @@ function jobSection(text, name) {
   return text.slice(start, next === -1 ? text.length : next);
 }
 
+function assertUsesAction(text, action) {
+  assert.ok([...text.matchAll(actionUse)].some(([, value]) => pinnedAction.exec(value)?.[2] === action),
+    `workflow must use pinned ${action}`);
+}
+
 test('release workflow is explicit-dispatch only and verifies authorization before publish', () => {
   const text = read('.github/workflows/release.yml');
   const build = jobSection(text, 'build');
@@ -75,7 +90,7 @@ test('release workflow is explicit-dispatch only and verifies authorization befo
     assert.doesNotMatch(publish, new RegExp(command.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')), `publish job must not run candidate command ${command}`);
   }
   assert.match(text, /persist-credentials:\s*false/);
-  assert.match(text, /actions\/upload-artifact@v7/);
+  assertUsesAction(text, 'actions/upload-artifact');
   assert.match(text, /name:\s*release-package/);
   assert.match(text, /name:\s*release-handoff/);
   assert.match(text, /npm publish "\$RUNNER_TEMP\/release-package\/\$ARTIFACT_FILE" --access public --ignore-scripts/);
@@ -98,12 +113,17 @@ test('workflow text normalization accepts CRLF checkout content', () => {
   assert.equal(normalizeNewlines('workflow_dispatch:\r\n  inputs:\r\n'), 'workflow_dispatch:\n  inputs:\n');
 });
 
+test('repository defaults to LF for text checkouts', () => {
+  assert.match(read('.gitattributes'), /^\* text=auto eol=lf$/m);
+});
+
 test('ci workflow triggers on PR and pushes to main', () => {
   const text = read('.github/workflows/ci.yml');
   assert.match(text, /pull_request:/);
   assert.match(text, /workflow_dispatch:/);
   assert.match(text, /^  push:\n    branches: \[main\]$/m);
   assert.match(text, /contents:\s*read/);
+  assert.match(text, /^concurrency:\n  group: ci-\$\{\{ github\.workflow \}\}-\$\{\{ github\.event_name \}\}-\$\{\{ github\.event\.pull_request\.number \|\| github\.run_id \}\}\n  cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}$/m);
   assert.match(text, /npm test/);
   assert.match(text, /npm run validate/);
   assert.match(text, /npm run eval:offline/);
@@ -114,10 +134,11 @@ test('ci workflow triggers on PR and pushes to main', () => {
 test('ci keeps the required Linux verify check and adds deterministic Windows verification', () => {
   const text = read('.github/workflows/ci.yml');
   const linux = jobSection(text, 'verify');
-  const windows = text.slice(text.indexOf('verify-windows:'));
+  const windows = jobSection(text, 'verify-windows');
   assert.match(linux, /^\s{4}runs-on:\s*ubuntu-22\.04$/m);
   assert.match(windows, /runs-on:\s*windows-latest/);
   for (const job of [linux, windows]) {
+    assert.match(job, /^    timeout-minutes: 30$/m);
     assert.match(job, /git fetch --depth=1 --no-tags origin refs\/tags\/v0\.8\.0:refs\/tags\/v0\.8\.0/);
     assert.match(job, /refs\/tags\/v0\.8\.0\^\{tag\}/);
     assert.match(job, /d03d7f4e5f63cf2c76a3e24f87854681ffac9959/);
@@ -148,6 +169,8 @@ test('ci keeps the required Linux verify check and adds deterministic Windows ve
   for (const command of ['npm ci', 'npm test', 'npm run validate', 'npm run eval:offline', 'npm run pack:dry-run']) {
     assert.match(windows, new RegExp(command.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   }
+  // Coverage thresholds are enforced on Linux only: POSIX-only installer paths are unreachable on Windows.
+  assert.match(windows, /^      - run: npm test\n      - run: npm run validate$/m);
   assert.doesNotMatch(windows, /npm run coverage/);
 });
 
@@ -178,9 +201,9 @@ test('provenance workflow is a reusable attestation workflow with artifact downl
   assert.match(text, /attestations:\s*write/);
   assert.match(text, /contents:\s*read/);
   assert.match(text, /id-token:\s*write/);
-  assert.match(text, /actions\/download-artifact@v8/);
+  assertUsesAction(text, 'actions/download-artifact');
   assert.match(text, /name:\s*\$\{\{ inputs\.artifact-name \}\}/);
-  assert.match(text, /actions\/attest@v4/);
+  assertUsesAction(text, 'actions/attest');
   assert.match(text, /sha256sum/);
   assert.match(text, /stat -c '%s'/);
   assert.match(text, /subject-path:.*runner\.temp.*provenance-package.*artifact-file/);
@@ -188,8 +211,8 @@ test('provenance workflow is a reusable attestation workflow with artifact downl
 
 test('provenance workflow uses subject-path attestation without custom predicate requirement', () => {
   const text = read('.github/workflows/generator-generic-ossf-slsa3-publish.yml');
-  assert.match(text, /actions\/download-artifact@v8/);
-  assert.match(text, /actions\/attest@v4/);
+  assertUsesAction(text, 'actions/download-artifact');
+  assertUsesAction(text, 'actions/attest');
   assert.match(text, /subject-path:.*runner\.temp.*provenance-package.*artifact-file/);
   assert.doesNotMatch(text, /predicate-type:/);
 });
@@ -197,6 +220,7 @@ test('provenance workflow uses subject-path attestation without custom predicate
 test('package metadata declares the hardened CI/runtime support floor', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8'));
   assert.equal(pkg.engines.node, '>=24');
+  assert.match(pkg.scripts.coverage, /--test-coverage-include='src\/\*\*\/\*\.mjs'/);
   assert.match(pkg.scripts.coverage, /--test-coverage-lines=96/);
   assert.match(pkg.scripts.coverage, /--test-coverage-branches=85/);
   assert.match(pkg.scripts.coverage, /--test-coverage-functions=94/);
@@ -236,7 +260,7 @@ test('ci and release workflows use node 24 with npm ci and npm cache', () => {
   assert.match(ci, /node-version:\s*24/);
   assert.match(ci, /cache:\s*npm/);
   assert.match(ci, /npm ci/);
-  assert.match(ci, /npm run coverage/);
+  assert.match(jobSection(ci, 'verify'), /npm run coverage/);
 
   assert.match(release, /node-version:\s*24/);
   assert.match(release, /cache:\s*npm/);
@@ -289,35 +313,34 @@ test('internal planning docs stay out of the shared repo surface', () => {
   assert.equal(fs.existsSync(path.resolve('docs/superpowers/specs/2026-07-07-release-provenance-failure-analysis.md')), false);
 });
 
-test('workflows use modern action major versions', () => {
+test('workflows pin third-party actions to full SHAs with version comments', () => {
   const ci = read('.github/workflows/ci.yml');
   const release = read('.github/workflows/release.yml');
   const tagRelease = read('.github/workflows/tag-release.yml');
   const liveEvaluation = read('.github/workflows/evaluation-live.yml');
   const provenance = read('.github/workflows/generator-generic-ossf-slsa3-publish.yml');
-  const maintained = ci + release + tagRelease + liveEvaluation;
-
-  assert.match(ci, /actions\/checkout@v7/);
-  assert.match(ci, /actions\/setup-node@v7/);
-
-  assert.match(release, /actions\/checkout@v7/);
-  assert.match(release, /actions\/setup-node@v7/);
-  assert.match(release, /actions\/upload-artifact@v7/);
-  assert.match(tagRelease, /actions\/checkout@v7/);
-  assert.match(tagRelease, /actions\/setup-node@v7/);
-  assert.match(liveEvaluation, /actions\/checkout@v7/);
-  assert.match(liveEvaluation, /actions\/setup-node@v7/);
-  assert.match(liveEvaluation, /actions\/upload-artifact@v7/);
+  for (const workflow of [ci, release, tagRelease, liveEvaluation]) {
+    assertUsesAction(workflow, 'actions/checkout');
+    assertUsesAction(workflow, 'actions/setup-node');
+  }
+  assertUsesAction(release, 'actions/upload-artifact');
+  assertUsesAction(liveEvaluation, 'actions/upload-artifact');
+  assertUsesAction(provenance, 'actions/download-artifact');
   assert.match(release, /gh release create/);
-
-  assert.match(provenance, /actions\/download-artifact@v8/);
-
-  assert.doesNotMatch(maintained, /actions\/(?:checkout|setup-node|upload-artifact)@v[1-6]\b/);
   assert.doesNotMatch(release, /softprops\/action-gh-release/);
-  assert.doesNotMatch(provenance, /actions\/download-artifact@v5/);
-});
 
-// ponytail: action SHAs are a follow-up hardening step once maintainers choose exact pins.
+  for (const name of fs.readdirSync(path.join(rootDir, '.github/workflows'))) {
+    if (!/\.ya?ml$/i.test(name)) continue;
+    for (const [, value] of read(`.github/workflows/${name}`).matchAll(actionUse)) {
+      if (/^(["']?)\.\/\.github\/workflows\/[\w.-]+\.ya?ml\1(?:[ \t]+#.*)?[ \t]*$/i.test(value)) continue;
+      const pin = pinnedAction.exec(value);
+      assert.ok(pin, `${name} must pin ${value} to a full SHA with a # vX.Y.Z comment`);
+      const [, , action, major] = pin;
+      const minimum = minimumActionMajors[action.toLowerCase()];
+      assert.ok(minimum === undefined || Number(major) >= minimum, `${name} requires ${action} v${minimum} or newer`);
+    }
+  }
+});
 
 
 test('release workflow validates release notes and creates the release from the exact target checkout', () => {
@@ -332,7 +355,7 @@ test('release workflow publishes and releases the exact checked artifact', () =>
   const text = read('.github/workflows/release.yml');
   assert.match(text, /EXPECTED="linmas-\$\{RELEASE_TAG#v\}\.tgz"/);
   assert.match(text, /node scripts\/artifact-integrity\.mjs/);
-  assert.match(text, /actions\/download-artifact@v8/);
+  assertUsesAction(text, 'actions/download-artifact');
   assert.match(text, /npm publish "\$RUNNER_TEMP\/release-package\/\$ARTIFACT_FILE" --access public --ignore-scripts/);
   assert.match(text, /gh release create "\$RELEASE_TAG" "\$RUNNER_TEMP\/release-package\/\$ARTIFACT_FILE"/);
   assert.ok(text.indexOf('Verify the exact artifact immediately before npm publication') < text.indexOf('npm publish'));
@@ -441,6 +464,7 @@ test('release notes file matching package version exists', () => {
 test('pr target guard keeps validate-target and accepts main as the PR base', () => {
   const text = read('.github/workflows/pr-target-guard.yml');
   const guard = jobSection(text, 'validate-target');
+  assert.match(guard, /^    timeout-minutes: 5$/m);
   assert.match(text, /pull_request:/);
   const types = text.match(/pull_request:\s*types:\s*\[([^\]\n]+)\]/)?.[1];
   assert.deepEqual(types?.split(',').map((type) => type.trim()).sort(), ['edited', 'opened', 'reopened', 'synchronize']);
@@ -471,6 +495,7 @@ test('branch policy docs require short-lived branches, PRs to main, and passing 
   const setup = read('.github/REPOSITORY_SETUP.md');
   assert.match(setup, /remove the `dev` protection rule and delete the remote `dev` branch/i);
   assert.match(setup, /Update required status checks if their names change/);
+  assert.match(setup, /Required status checks — `verify`, `verify-windows`, and `validate-target`/);
   assert.match(setup, /\/branches\/main\/protection/);
   assert.doesNotMatch(setup, /\/branches\/dev\/protection/);
   assert.match(setup, /CODEX_API_KEY/);
@@ -486,6 +511,8 @@ test('repository bootstrap only provisions the main branch', () => {
   const bootstrap = read('scripts/bootstrap-github-repo.mjs');
   assert.match(bootstrap, /git push -u origin main/);
   assert.match(bootstrap, /\/branches\/main\/protection/);
+  const payload = JSON.parse(bootstrap.match(/'(\{"required_status_checks":.*\})'/)[1]);
+  assert.deepEqual(payload.required_status_checks.checks.map(({ context }) => context), ['verify', 'verify-windows', 'validate-target']);
   assert.doesNotMatch(bootstrap, /\bdev\b/i);
 });
 

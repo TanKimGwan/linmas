@@ -56,7 +56,7 @@ jobs:
       AUTHORIZED_INVENTORY_SHA256: ${{ inputs.artifact_inventory_sha256 }}
     steps:
       - name: Checkout trusted release controls from main
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           ref: main
@@ -72,14 +72,14 @@ jobs:
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $GIT_BASIC_AUTH" fetch origin main --tags
 
       - name: Check out the authorized target commit
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           ref: ${{ env.TARGET_SHA }}
           persist-credentials: false
 
       - name: Setup Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
@@ -278,7 +278,7 @@ jobs:
           fi
 
       - name: Upload exact package artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-package
           path: ${{ steps.handoff.outputs.handoff_dir }}/${{ inputs.artifact_file }}
@@ -286,7 +286,7 @@ jobs:
           include-hidden-files: true
 
       - name: Upload exact handoff manifest
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-handoff
           path: ${{ steps.handoff.outputs.handoff_dir }}/handoff.json
@@ -312,14 +312,14 @@ jobs:
       AUTHORIZED_INVENTORY_SHA256: ${{ inputs.artifact_inventory_sha256 }}
     steps:
       - name: Checkout the exact release notes commit
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           ref: ${{ env.TARGET_SHA }}
           persist-credentials: false
 
       - name: Checkout immutable workflow controls for privileged checks
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
           ref: ${{ github.workflow_sha }}
@@ -327,7 +327,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Node for trusted publication
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
@@ -339,13 +339,13 @@ jobs:
           NPM_VERSION="$NPM_VERSION" node -e 'const [major = 0, minor = 0, patch = 0] = (process.env.NPM_VERSION || "0.0.0").split(".").map(Number); const ok = major > 11 || (major === 11 && (minor > 5 || (minor === 5 && patch >= 1))); if (!ok) { console.error(`npm ${process.env.NPM_VERSION} does not support trusted publishing`); process.exit(1); }'
 
       - name: Download the exact package artifact
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-package
           path: ${{ runner.temp }}/release-package
 
       - name: Download the exact handoff manifest
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-handoff
           path: ${{ runner.temp }}/release-handoff
