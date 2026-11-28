@@ -26,17 +26,17 @@ The npm package and Codex marketplace are separate distribution paths. Installin
 
 ## AI agent compatibility
 
-The [compatibility evidence policy](docs/compatibility/COMPATIBILITY.md) defines the boundaries of operation-level claims. The candidate's [clean content identity](compatibility/evidence/v0.9.0-content-identity.json) will be regenerated for the final content; it is not a clean acceptance by itself. An external acceptance record, not yet created, must bind the final commit SHA, clean Git status, measured package and plugin artifacts, and the evidence disposition. Installation detection is not runtime conformance. This branch is an unreleased 0.9.0 candidate; pinned 0.8.0 installation examples refer to the existing release.
+The [compatibility evidence policy](docs/compatibility/COMPATIBILITY.md) defines the boundaries of operation-level claims. The [clean content identity](compatibility/evidence/v0.9.0-content-identity.json) is revision-bound. Clean acceptance requires a separate record that binds the final commit SHA, clean Git status, measured package and plugin artifacts, and the evidence disposition. See the [0.9.4 release notes](releases/0.9.4.md) for verification limits.
 
 Codex is the primary native integration and the reference path for OpenAI Build Week 2026. Linmas remains compatible with other agents through verified managed installation or portable Markdown instructions:
 
 | AI agent or surface | Compatibility level | Available Linmas surface |
 | --- | --- | --- |
 | Codex | **Primary / native** | Git marketplace plugin, eleven skills, seven native MCP tools, managed skill directory, and Codex provider-backed review. |
-| Claude Code | **Managed installation adapter** | Managed installation of eleven skills with optional MCP registration through the Claude Code CLI from source and in the next release. Claude Code form elicitation remains unverified. |
+| Claude Code | **Managed installation adapter** | Managed installation of eleven skills with optional MCP registration through the Claude Code CLI. Claude Code form elicitation remains unverified. |
 | Gemini CLI and other coding agents | **Portable / manual** | Import or adapt the relevant `skills/linmas-*/SKILL.md` instructions if the agent supports equivalent project or user instructions. There is no Gemini-specific installer, provider adapter, MCP registration, or verified parity claim yet. |
 
-Automated tests use a simulated Claude CLI. A manual smoke test with Claude Code 2.1.332 on Linux with Node.js 24 used project scope and the symlink runtime layout. It listed seven tools, and uninstall removed the entry, leaving `{"mcpServers": {}}` in `.mcp.json`. Other Claude Code versions, macOS, Windows, and Claude Code form elicitation remain unverified. This release was verified offline and does not establish live provider or production runtime behavior.
+Automated tests use a simulated Claude CLI. A manual smoke test with Claude Code 2.1.332 on Linux with Node.js 24 used project scope and the symlink runtime layout. It listed seven tools, and uninstall removed the entry, leaving `{"mcpServers": {}}` in `.mcp.json`. Other Claude Code versions, macOS, Windows, and Claude Code form elicitation remain unverified. No live provider review was run for 0.9.4.
 
 Portable compatibility covers the defensive instruction content, not automatic installation or identical runtime behavior. Human review, authorization, and the Linmas safety boundary still apply in every host.
 
@@ -72,21 +72,21 @@ node bin/linmas.mjs review --skill linmas-secure-code-reviewer --input patch.dif
 For a global CLI installation:
 
 ```bash
-npm install --global linmas@0.8.0
+npm install --global linmas@0.9.4
 linmas list
 ```
 
 For a one-time invocation without a global install:
 
 ```bash
-npx --yes linmas@0.8.0 list
-npx --yes linmas@0.8.0 review --skill linmas-secure-code-reviewer --input patch.diff
+npx --yes linmas@0.9.4 list
+npx --yes linmas@0.9.4 review --skill linmas-secure-code-reviewer --input patch.diff
 ```
 
 For a project-local dependency:
 
 ```bash
-npm install --save-dev linmas@0.8.0
+npm install --save-dev linmas@0.9.4
 npx linmas list
 ```
 
@@ -109,7 +109,7 @@ This is a public **GitHub repository marketplace**, not an entry in the global C
 On every computer where you want to use Linmas, run:
 
 ```bash
-codex plugin marketplace add TanKimGwan/linmas --ref v0.8.0
+codex plugin marketplace add TanKimGwan/linmas --ref v0.9.4
 codex plugin add linmas@linmas
 codex plugin list
 ```
@@ -119,7 +119,7 @@ Then restart Codex completely and create a fresh task. If the plugin is still mi
 For a reproducible immutable release, pin the repository ref:
 
 ```bash
-codex plugin marketplace add TanKimGwan/linmas --ref v0.8.0
+codex plugin marketplace add TanKimGwan/linmas --ref v0.9.4
 codex plugin add linmas@linmas
 ```
 
@@ -153,7 +153,7 @@ The native MCP server exposes exactly seven tools:
 
 After `linmas_review_execute` returns, pass `reviewReference.handle` as `review_handle` and `reviewReference.capsuleDigest` as `capsule_digest` to `linmas_review_decide`. Do not send a caller-supplied `review_result`; the decision flow uses the bound process-local reference and exact digest.
 
-From this source checkout, `linmas_proof_create` accepts either a capsule file or a sealed Codex Security scan directory as `source_path`. Once it starts writing the bundle, the call can exceed `timeout_ms`. See the [MCP error contract](mcp/ERRORS.md) for its limits and error codes.
+In 0.9.4, `linmas_proof_create` accepts either a capsule file or a sealed Codex Security scan directory as `source_path`. Once it starts writing the bundle, the call can exceed `timeout_ms`. See the [MCP error contract](mcp/ERRORS.md) for its limits and error codes.
 
 To refresh an existing marketplace installation that follows a moving ref such
 as `main`, run:
@@ -166,11 +166,12 @@ codex plugin list --json
 ```
 
 `marketplace upgrade` refreshes the configured ref; it does not change an
-immutable `v0.7.0` ref, and a second `marketplace add` with `--ref v0.8.0` is
-rejected while the old source is registered. For the pinned `v0.7.0` →
-`v0.8.0` migration, remove the installed plugin and old marketplace, re-add it
-with `--ref v0.8.0`, install the plugin again, and verify the configured ref and
-installed version as shown in the [0.8.0 release migration](releases/0.8.0.md#upgrade-070--080).
+immutable `v0.7.0` ref or any other tag. A second `marketplace add` with
+`--ref v0.9.4` is rejected while the old source is registered. To move a pin
+from `v0.7.0`, `v0.8.0`, `v0.9.2`, or `v0.9.3`, remove the installed plugin
+and old marketplace, re-add with `--ref v0.9.4`, reinstall, then verify the
+configured ref and version. The [0.8.0 release notes](releases/0.8.0.md#upgrade-070--080)
+document the historical migration.
 Always restart Codex and start a fresh task after verification.
 
 To remove it:
@@ -184,13 +185,13 @@ This is a Codex plugin marketplace installation. It does not make Linmas appear 
 
 ## Install managed skills with Linmas
 
-For skills-only installation with the published 0.9.3 package, run `npx --yes linmas@0.9.3 install` to start the interactive wizard. To select a project scope and method explicitly:
+Run `npx --yes linmas@0.9.4 install` to start the interactive wizard. To select a project scope and method explicitly:
 
 ```bash
-npx --yes linmas@0.9.3 install --skill linmas-secure-code-reviewer --agent claude --scope project --project "$PWD" --method symlink --yes
+npx --yes linmas@0.9.4 install --skill linmas-secure-code-reviewer --agent claude --scope project --project "$PWD" --method symlink --yes
 ```
 
-From this source checkout, the native installer manages Claude Code and Codex skills in a project or your user home. `--project` must name an existing directory. Project scope writes inside that directory; global scope writes under your home and is separate from an npm global executable install.
+The native installer manages Claude Code and Codex skills in a project or your user home. `--project` must name an existing directory. Project scope writes inside that directory; global scope writes under your home and is separate from an npm global executable install.
 
 Preview a project symlink install, then confirm it:
 
@@ -211,7 +212,7 @@ node bin/linmas.mjs uninstall --skill linmas-secure-code-reviewer --agent claude
 
 Local edits and files without a valid Linmas ownership record are preserved. Replacing modified or unmanaged skills requires interactive backup confirmation. Scoped apply is supported on POSIX systems with the required safe filesystem primitives. Windows fails closed before writing. Install the Codex MCP plugin through the marketplace.
 
-From this source checkout and in the next release, the Claude Code installer previews the stdio command and offers to register `linmas`. Global scope maps to Claude's `user` scope. Project scope uses Claude's `project` scope and adds a machine-specific absolute path to the project's `.mcp.json`. Claude Code may require project approval when you open it. The installer copies the runtime into a private directory under `.agents` in the selected home or project and registers the absolute path to `.agents/linmas-mcp/mcp/server.mjs`.
+In 0.9.4, the Claude Code installer previews the stdio command and offers to register `linmas`. Global scope maps to Claude's `user` scope. Project scope uses Claude's `project` scope and adds a machine-specific absolute path to the project's `.mcp.json`. Claude Code may require project approval when you open it. The installer copies the runtime into a private directory under `.agents` in the selected home or project and registers the absolute path to `.agents/linmas-mcp/mcp/server.mjs`.
 
 `--yes` confirms the scoped preview, including MCP. It does not approve replacing modified or unmanaged content. Use the interactive preview and backup confirmation for skill replacements. Use `--no-mcp` for skills only or `--dry-run` to preview without writing. If the registration attempt fails, the command keeps the installed skills. The exit status depends on the failure described below. If an unmanaged `linmas` MCP entry already exists, install preserves it, reports the conflict, and exits nonzero when MCP setup is confirmed. Use `--no-mcp` to install skills without checking the entry.
 
@@ -275,7 +276,7 @@ npx --yes skills@1.7.6 remove linmas-secure-code-reviewer --agent claude-code --
 
 The repository argument follows its default remote ref; the version pin applies to the CLI. This route installs skill files only and does not configure Linmas MCP. Use the Codex marketplace path above for the plugin and MCP tools.
 
-Live Claude provider execution is a separate opt-in surface. It requires `ANTHROPIC_API_KEY`, an explicit model through `LINMAS_EVAL_MODEL` or the CLI, and confirmation before the named input leaves the machine. Installing skills does not transmit review data. In the published 0.9.3 package the Claude provider reports `authMode` as `api-key`, which the capsule validator rejects, so a Claude review that builds a capsule (CLI `--capsule` or MCP `linmas_review_execute`) fails capsule validation after the provider responds. This source checkout reports `apiKey`, which the validator accepts.
+Live Claude provider execution is a separate opt-in surface. It requires `ANTHROPIC_API_KEY`, an explicit model through `LINMAS_EVAL_MODEL` or the CLI, and confirmation before the named input leaves the machine. Installing skills does not transmit review data. In 0.9.3, the Claude provider reported `authMode` as `api-key`, which caused capsule validation to fail after the provider responded. In 0.9.4 it reports `apiKey`, which the validator accepts for CLI `--capsule` and MCP `linmas_review_execute`.
 
 ## Use Linmas with Gemini or another AI coding agent
 
@@ -379,7 +380,7 @@ Decide which Linmas specialist should review it first. Explain why, name one alt
 Do not modify files, execute tests, or call a live provider.
 ```
 
-**Expected result:** one best-fit skill, a reason, one relevant alternate, and the next context to collect. From this source checkout, the router names at most one lead and one alternate, and when the domain, target, and goal are all unknown it makes no recommendation and asks clarifying questions instead.
+**Expected result:** a reasoned recommendation with at most one lead and one alternate, plus the context to collect next. When the domain, target, and goal are all unknown, the router asks clarifying questions and makes no recommendation.
 
 ### 2. Secure Code Reviewer
 
@@ -552,7 +553,7 @@ codex plugin list
 Expected plugin entry:
 
 ```text
-linmas@linmas  installed, enabled  0.8.0
+linmas@linmas  installed, enabled  0.9.4
 ```
 
 If a new installation is not discovered in a current task, restart the Codex desktop/app-server and create a new task. Then ask Codex to list the Linmas skills or MCP tools.
@@ -570,9 +571,9 @@ codex plugin add linmas@linmas
 ```
 
 If `linmas` is already configured, use `codex plugin marketplace upgrade linmas`
-instead of adding it a second time. If it is pinned to `v0.7.0`, follow the
-[pinned migration](releases/0.8.0.md#upgrade-070--080) so the old source is
-removed before it is re-added with `--ref v0.8.0`.
+instead of adding it a second time. For a pinned marketplace, remove the old
+source before re-adding it with `--ref v0.9.4` as described in the
+[Codex plugin steps](#install-as-a-codex-plugin).
 
 If you were searching the Codex Plugins Directory, Linmas may not appear there yet because the public GitHub marketplace and the official global directory are separate distribution channels.
 
