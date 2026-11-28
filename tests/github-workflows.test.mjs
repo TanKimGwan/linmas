@@ -98,11 +98,11 @@ test('workflow text normalization accepts CRLF checkout content', () => {
   assert.equal(normalizeNewlines('workflow_dispatch:\r\n  inputs:\r\n'), 'workflow_dispatch:\n  inputs:\n');
 });
 
-test('ci workflow triggers on PR and pushes to dev/main', () => {
+test('ci workflow triggers on PR and pushes to main', () => {
   const text = read('.github/workflows/ci.yml');
   assert.match(text, /pull_request:/);
   assert.match(text, /workflow_dispatch:/);
-  assert.match(text, /branches:\s*\[dev,\s*main\]/);
+  assert.match(text, /^  push:\n    branches: \[main\]$/m);
   assert.match(text, /contents:\s*read/);
   assert.match(text, /npm test/);
   assert.match(text, /npm run validate/);
@@ -420,10 +420,11 @@ test('release handoff validation accepts producer metadata and rejects mismatche
   assert.notEqual(validate(wrongDigest).status, 0);
 });
 
-test('dependabot targets dev for github-actions and npm updates', () => {
+test('dependabot targets main for github-actions and npm updates', () => {
   const text = read('.github/dependabot.yml');
-  assert.match(text, /package-ecosystem:\s*"github-actions"[\s\S]*target-branch:\s*"dev"/);
-  assert.match(text, /package-ecosystem:\s*"npm"[\s\S]*target-branch:\s*"dev"/);
+  for (const ecosystem of ['github-actions', 'npm']) {
+    assert.match(text, new RegExp(`package-ecosystem: "${ecosystem}"\\n +directory: "/"\\n +target-branch: "main"`));
+  }
 });
 
 
@@ -437,39 +438,40 @@ test('release notes file matching package version exists', () => {
   assert.match(content, new RegExp(`^# Linmas ${version.replace(/\./g, '\\.')}`));
 });
 
-test('pr target guard workflow enforces dev-first promotion to main', () => {
+test('pr target guard keeps validate-target and accepts main as the PR base', () => {
   const text = read('.github/workflows/pr-target-guard.yml');
+  const guard = jobSection(text, 'validate-target');
   assert.match(text, /pull_request:/);
-  assert.match(text, /env:\s*[\s\S]*BASE_REF:\s*\$\{\{ github\.base_ref \}\}/);
-  assert.match(text, /env:\s*[\s\S]*HEAD_REF:\s*\$\{\{ github\.head_ref \}\}/);
-  assert.match(text, /base="\$BASE_REF"/);
-  assert.match(text, /head="\$HEAD_REF"/);
-  assert.match(text, /base.*dev|dev.*base/s);
-  assert.match(text, /head.*dev|dev.*head/s);
+  assert.match(text, /types:\s*\[[^\]\n]*\bedited\b[^\]\n]*\]/);
+  assert.match(guard, /BASE_REF:\s*\$\{\{ github\.base_ref \}\}/);
+  assert.match(guard, /if \[ "\$BASE_REF" != "main" \]; then\n[^\n]*\n\s*exit 1\n\s*fi\s*$/);
+  assert.doesNotMatch(guard, /HEAD_REF|github\.head_ref/);
 });
 
-test('main pushes propose a no-force ancestry sync PR back to dev', () => {
-  const text = read('.github/workflows/sync-main-to-dev.yml');
-  assert.match(text, /push:\s*\n\s*branches:\s*\[main\]/);
-  assert.match(text, /contents:\s*write/);
-  assert.match(text, /pull-requests:\s*write/);
-  assert.match(text, /actions:\s*write/);
-  assert.match(text, /group:\s*main-to-dev-sync/);
-  assert.match(text, /\.ahead_by/);
-  assert.match(text, /automation\/sync-main-to-dev-\$\{GITHUB_RUN_ID\}/);
-  assert.match(text, /gh api --method POST/);
-  assert.match(text, /gh workflow run ci\.yml --repo "\$REPO" --ref "\$BRANCH"/);
-  assert.match(text, /gh pr create[\s\S]*--base dev/);
-  assert.ok(text.indexOf('gh workflow run ci.yml') < text.indexOf('gh pr create'), 'bot CI dispatch must happen before PR creation');
-  assert.match(text, /--head "\$BRANCH"/);
-  assert.doesNotMatch(text, /force|gh pr merge|auto-merge/i);
+test('GitHub workflows have no dev branch or ancestry sync references', () => {
+  for (const name of fs.readdirSync(path.join(rootDir, '.github/workflows'))) {
+    if (!/\.ya?ml$/i.test(name)) continue;
+    assert.doesNotMatch(name, /\bdev\b/i);
+    const text = read(`.github/workflows/${name}`).replace(/--dev \/dev|\/dev\/null|\/proc\/net\/dev|libcap-dev/g, '');
+    assert.doesNotMatch(text, /\bdev\b/i, name);
+  }
 });
 
-test('branch policy docs state main is public-facing and dev is the normal PR target', () => {
+test('branch policy docs require short-lived branches, PRs to main, and passing CI', () => {
   const contributing = read('CONTRIBUTING.md');
-  assert.match(contributing, /pull requests go to `dev`/i);
+  assert.match(contributing, /short-lived branch from `main` and open a pull request to `main`/i);
+  assert.match(contributing, /Do not push directly/);
+  assert.match(contributing, /required CI checks pass/);
+  assert.match(contributing, /Stage exact files only/);
+  assert.match(contributing, /Publish releases only through the release workflow/);
+  const template = read('.github/PULL_REQUEST_TEMPLATE.md');
+  assert.match(template, /short-lived branch and targets `main`/);
+  assert.match(template, /Required CI checks pass before merge/);
   const setup = read('.github/REPOSITORY_SETUP.md');
-  assert.match(setup, /main-to-dev ancestry sync PR/i);
+  assert.match(setup, /remove the `dev` protection rule and delete the remote `dev` branch/i);
+  assert.match(setup, /Update required status checks if their names change/);
+  assert.match(setup, /\/branches\/main\/protection/);
+  assert.doesNotMatch(setup, /\/branches\/dev\/protection/);
   assert.match(setup, /CODEX_API_KEY/);
   assert.match(setup, /LINMAS_EVAL_MODEL/);
   assert.match(setup, /trusted publishing/i);
@@ -477,6 +479,13 @@ test('branch policy docs state main is public-facing and dev is the normal PR ta
   assert.match(setup, /Proof-carrying defensive security reviews for AI-assisted software/);
   // ponytail: PUBLIC_RELEASE_CHECKLIST.md and QUALITY_GATES.md are internal-only docs
   // removed from remote; branch policy assertions retained via CONTRIBUTING.md
+});
+
+test('repository bootstrap only provisions the main branch', () => {
+  const bootstrap = read('scripts/bootstrap-github-repo.mjs');
+  assert.match(bootstrap, /git push -u origin main/);
+  assert.match(bootstrap, /\/branches\/main\/protection/);
+  assert.doesNotMatch(bootstrap, /\bdev\b/i);
 });
 
 test('public release gates are captured in internal release checklist', () => {

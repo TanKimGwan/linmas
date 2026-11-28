@@ -1,7 +1,8 @@
 # Contributing to Linmas
 
-Normal pull requests go to `dev`.
-`main` is the public-facing default branch and only accepts promotion from `dev`.
+Create a short-lived branch from `main` and open a pull request to `main`.
+`main` is the protected, public-facing default branch. Do not push directly to it.
+Merge only after the required CI checks pass.
 
 ## 1. Contribution Scope
 
@@ -100,3 +101,4 @@ git diff --cached --name-only
 ## 7. Release Contributions
 
 Release-related changes must also pass `PUBLIC_RELEASE_CHECKLIST.md`.
+Publish releases only through the release workflow.

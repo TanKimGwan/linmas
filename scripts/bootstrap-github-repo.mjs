@@ -44,12 +44,9 @@ const steps = [
     note: 'Required for the release workflow to publish. Keep the token value out of the repository.',
   },
   {
-    title: 'Create the dev branch',
+    title: 'Push the initial main branch',
     cmds: [
       `git push -u origin main`,
-      `git switch -c dev`,
-      `git push -u origin dev`,
-      `git switch main`,
     ],
     note: 'Run from the clean public repo clone after adding the origin remote.',
   },
@@ -66,18 +63,6 @@ const steps = [
     note: 'Requires a GitHub plan that supports branch protection. May fail on free-tier repos — if so, configure manually in Settings → Branches.',
   },
   {
-    title: 'Configure branch protection — dev',
-    cmds: [
-      `gh api repos/${REPO}/branches/dev/protection \\`,
-      `  --method PUT \\`,
-      `  --field required_status_checks='{"checks":[{"context":"verify"}],"strict":true}' \\`,
-      `  --field enforce_admins=true \\`,
-      `  --field required_pull_request_reviews='{}' \\`,
-      `  --field restrictions=null`,
-    ],
-    note: 'Same plan limitation as main. Configure manually if API fails.',
-  },
-  {
     title: 'Final verification',
     cmds: [
       `echo "=== Branch listing ==="`,
@@ -85,9 +70,6 @@ const steps = [
       `echo ""`,
       `echo "=== Branch protection (main) ==="`,
       `gh api repos/${REPO}/branches/main/protection --jq '.required_status_checks.contexts'`,
-      `echo ""`,
-      `echo "=== Branch protection (dev) ==="`,
-      `gh api repos/${REPO}/branches/dev/protection --jq '.required_status_checks.contexts'`,
       `echo ""`,
       `echo "=== Secrets ==="`,
       `gh secret list ${REPO_FLAG}`,
@@ -121,9 +103,6 @@ console.log(`2. Create the new empty repo "TanKimGwan/linmas" on GitHub.`);
 console.log(`3. Push the clean public tree to the new repo:`);
 console.log(`     git remote add origin git@github.com:${REPO}.git`);
 console.log(`     git push -u origin main`);
-console.log(`     git switch -c dev`);
-console.log(`     git push -u origin dev`);
-console.log(`     git switch main`);
 console.log(`4. Confirm the first CI run passes.`);
 console.log(`5. Enable GitHub Actions if disabled.`);
 console.log(`6. Make the repo public (or keep private — maintainer decision).`);
