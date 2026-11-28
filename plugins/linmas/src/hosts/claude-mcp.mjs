@@ -35,14 +35,29 @@ function readEntry(configPath) {
     const config = JSON.parse(fs.readFileSync(fd, 'utf8'));
     if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error();
     const servers = config.mcpServers;
-    if (servers === undefined) return { exists: false };
-    if (!servers || typeof servers !== 'object' || Array.isArray(servers)) throw new Error();
-    return { exists: Object.hasOwn(servers, NAME), server: servers[NAME] };
+    if (servers !== undefined && (!servers || typeof servers !== 'object' || Array.isArray(servers))) throw new Error();
+    return { config, exists: Object.hasOwn(servers ?? {}, NAME), server: servers?.[NAME] };
   } catch (error) {
     if (error.code === 'ENOENT' && fd === undefined) return { exists: false };
     throw new Error(`Claude MCP configuration could not be read safely at ${configPath}.`);
   } finally {
     if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
+function checkRuntimeReferences(target, config, serverPath) {
+  const check = (servers, project) => {
+    const reference = Object.entries(servers ?? {}).find(([name, server]) =>
+      (project !== undefined || name !== NAME) && Array.isArray(server?.args) && server.args.includes(serverPath));
+    if (!reference) return;
+    const location = project === undefined ? '' : ` in project ${JSON.stringify(project)}`;
+    throw new Error(`MCP entry ${JSON.stringify(reference[0])}${location} in ${target.configPath} still references the runtime. ${RETAINED} Remove or repoint the entry and retry the same Linmas uninstall.`);
+  };
+  check(config?.mcpServers);
+  if (target.scope === 'global') {
+    for (const [key, entry] of Object.entries(config?.projects ?? {})) {
+      check(entry?.mcpServers, key);
+    }
   }
 }
 
@@ -618,8 +633,19 @@ export function uninstallClaudeMcp(target, expected, runner, hasClaudeSkills, wa
     if (!belongsToTarget(record, target)) {
       throw new Error(`Claude Code MCP configuration or runtime path changed. ${claudeMcpRecovery(target, record)}`);
     }
+    const checkConfig = (entry) => {
+      checkRuntimeReferences(target, entry.config, record.server.args[0]);
+      if (target.scope === 'global' && record.verificationPending && !entry.exists) {
+        const locations = [target.runtimeRoot, ...storagePaths(target, record)].map(shellQuote).join(', ');
+        throw new Error(`Claude Code MCP registration is still unverified. ${RETAINED} `
+          + 'Find the configuration file Claude Code actually used and remove the linmas entry there if it is yours. '
+          + `Ensure Claude Code uses ${shellQuote(target.configPath)}, then run linmas install again with the same scope `
+          + `to re-evaluate the record, or manually remove the runtime at ${locations}.`);
+      }
+      return entry.exists && !isDeepStrictEqual(entry.server, record.server);
+    };
     const current = readEntry(target.configPath);
-    if (current.exists && !isDeepStrictEqual(current.server, record.server)) return 'foreign';
+    if (checkConfig(current)) return 'foreign';
     const inspect = () => checkRuntime(target, record, () => managedRuntime(target, activeRuntime(record, anchor), anchor));
     inspect();
     const cli = current.exists ? findClaude(target) : null;
@@ -629,8 +655,8 @@ export function uninstallClaudeMcp(target, expected, runner, hasClaudeSkills, wa
     if (blocked) return blocked;
     // ponytail: Claude removes by name. Use conditional removal if Claude exposes it.
     const before = readEntry(target.configPath);
+    if (checkConfig(before)) return 'foreign';
     if (before.exists) {
-      if (!isDeepStrictEqual(before.server, record.server)) return 'foreign';
       if (!current.exists) return 'configuration-mismatch';
       if (!cli) return 'missing-cli';
       try { invoke(target, cli, ['mcp', ...cliArguments(target)], runner); }
@@ -638,10 +664,10 @@ export function uninstallClaudeMcp(target, expected, runner, hasClaudeSkills, wa
       const blockedAfterRemove = unverified();
       if (blockedAfterRemove) return blockedAfterRemove;
       const after = readEntry(target.configPath);
+      checkRuntimeReferences(target, after.config, record.server.args[0]);
       if (after.exists) return isDeepStrictEqual(after.server, record.server) ? 'removal-failed' : 'foreign';
     }
 
-    // A missing entry in the scoped file and no alternate user config prove absence without starting a server.
     checkRuntime(target, record, () => reconcileRuntime(target, record, anchor, (next) => {
       save({ ...manifest, claudeMcp: next });
       record = next;
