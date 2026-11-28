@@ -2,7 +2,8 @@
 
 Create a short-lived branch from `main` and open a pull request to `main`.
 `main` is the protected, public-facing default branch. Do not push directly to it.
-Merge only after the required CI checks pass.
+Merge only after the required CI checks pass. CI cancels superseded runs for the same pull request.
+Pin new third-party GitHub Actions to full commit SHAs with version comments such as `# vX.Y.Z`.
 
 ## 1. Contribution Scope
 

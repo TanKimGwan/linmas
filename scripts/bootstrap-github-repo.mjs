@@ -53,12 +53,8 @@ const steps = [
   {
     title: 'Configure branch protection — main',
     cmds: [
-      `gh api repos/${REPO}/branches/main/protection \\`,
-      `  --method PUT \\`,
-      `  --field required_status_checks='{"checks":[{"context":"verify"}],"strict":true}' \\`,
-      `  --field enforce_admins=true \\`,
-      `  --field required_pull_request_reviews='{}' \\`,
-      `  --field restrictions=null`,
+      `printf '%s\\n' '{"required_status_checks":{"checks":[{"context":"verify"},{"context":"verify-windows"},{"context":"validate-target"}],"strict":true},"enforce_admins":true,"required_pull_request_reviews":{},"restrictions":null}' | \\`,
+      `  gh api repos/${REPO}/branches/main/protection --method PUT --input -`,
     ],
     note: 'Requires a GitHub plan that supports branch protection. May fail on free-tier repos — if so, configure manually in Settings → Branches.',
   },

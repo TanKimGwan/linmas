@@ -7,6 +7,7 @@ permissions:
 jobs:
   validate-target:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Require main as the pull request base
         env:

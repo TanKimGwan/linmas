@@ -18,7 +18,7 @@ Protect `main` with these settings:
 | Setting | main |
 |---|---|
 | Require pull request before merging | ✅ |
-| Required status checks — `verify` | ✅ |
+| Required status checks — `verify`, `verify-windows`, and `validate-target` | ✅ |
 | Block force pushes | ✅ |
 | Block deletion | ✅ |
 
@@ -27,12 +27,17 @@ Apply via GitHub web UI (Settings → Branches → Add rule) or with `gh`:
 ```bash
 REPO="TanKimGwan/linmas"
 
-gh api repos/$REPO/branches/main/protection \
-  --method PUT \
-  --field required_status_checks='{"checks":[{"context":"verify"}],"strict":true}' \
-  --field enforce_admins=true \
-  --field required_pull_request_reviews='{}' \
-  --field restrictions=null
+gh api "repos/$REPO/branches/main/protection" --method PUT --input - <<'JSON'
+{
+  "required_status_checks": {
+    "checks": [{"context":"verify"}, {"context":"verify-windows"}, {"context":"validate-target"}],
+    "strict": true
+  },
+  "enforce_admins": true,
+  "required_pull_request_reviews": {},
+  "restrictions": null
+}
+JSON
 ```
 
 > **Note:** Branch protection via API may require a GitHub plan that supports it. If the API returns an error, configure manually in the GitHub UI.
@@ -41,10 +46,11 @@ gh api repos/$REPO/branches/main/protection \
 
 - Keep `main` as the default branch and require pull requests and CI to protect it from direct pushes.
 - Retarget open pull requests from `dev` to `main`, then remove the `dev` protection rule and delete the remote `dev` branch.
-- Update required status checks if their names change. The `verify` and `validate-target` job names are preserved, so keep both wherever they are already required.
+- Update required status checks if their names change. Require `verify`, `verify-windows`, and `validate-target` on `main`.
 
 ## 4. Secrets
 
+- Enable secret scanning with push protection and enable Dependabot security updates in the repository settings.
 - npm publishing uses npm trusted publishing with GitHub Actions OIDC; no long-lived npm token is required.
 - `CODEX_API_KEY` is required only by the advisory live-evaluation workflow. Local Linmas users continue to authenticate through Codex.
 - Set the live model as repository variable `LINMAS_EVAL_MODEL`.
@@ -59,9 +65,9 @@ gh api repos/$REPO/branches/main/protection \
 
 - Workflows are included in `.github/workflows/`.
 - Enable Actions in the new repo (Settings → Actions → Allow all actions).
+- Third-party actions are pinned to full commit SHAs with version comments. Dependabot opens pull requests to keep those pins current.
 - After the initial push, confirm `ci.yml` runs on pushes to `main` and on pull requests.
-- The `verify` status check is required by branch protection — it is the job name in `ci.yml`.
-- Confirm the `validate-target` check passes for a pull request to `main`.
+- Confirm the `verify` and `verify-windows` jobs in `ci.yml` and the `validate-target` job in `pr-target-guard.yml` pass for a pull request to `main`.
 - Use the release workflow for publishing releases.
 
 ## 6. Repo Metadata
@@ -82,7 +88,8 @@ gh repo edit TanKimGwan/linmas \
 ## 7. After Setup Checklist
 
 - [ ] Default branch is `main`.
-- [ ] `main` branch protection is configured (PR required, `verify` check, no force-push).
+- [ ] `main` branch protection requires a PR and the `verify`, `verify-windows`, and `validate-target` checks, and blocks force pushes.
+- [ ] Secret scanning with push protection and Dependabot security updates are enabled.
 - [ ] npm trusted publishing is connected to the release workflow.
 - [ ] `CODEX_API_KEY` secret and `LINMAS_EVAL_MODEL` variable are set for live evaluation.
 - [ ] GitHub Actions are enabled.
