@@ -43,10 +43,13 @@ function fixture(t, scope = 'project', { customConfig = false, homeProject = fal
       assert.equal(options.shell, false);
       assert.equal(options.cwd, root);
       assert.equal(options.env.HOME, homedir);
-      const action = args[1];
+      const action = args[0] === '--version' ? '--version' : args[1];
       const json = args[5];
       if (action !== 'get' || !runner) assert.equal(options.env.CLAUDE_CONFIG_DIR, env.CLAUDE_CONFIG_DIR);
-      if (action === 'get') {
+      if (action === '--version') {
+        assert.deepEqual(args, ['--version']);
+        assert.equal(options.stdio, 'ignore');
+      } else if (action === 'get') {
         assert.deepEqual(args, ['mcp', 'get', 'linmas']);
         assert.deepEqual(options.stdio, ['ignore', 'pipe', 'pipe']);
       } else {
@@ -285,9 +288,21 @@ for (const status of [126, 127]) {
     assert.match(retained.stderr, /MCP was not registered. The runtime and record were retained/);
     assert.deepEqual(data.manifest().claudeMcp, { ...record, registered: false });
     assert.equal(fs.existsSync(data.serverPath), true);
-    assert.deepEqual(data.calls, ['add-json', 'add-json', 'add-json']);
+    assert.deepEqual(data.calls, ['add-json', '--version', 'add-json', 'add-json']);
   });
 }
+
+test('exit 127 from registration keeps the first-time MCP state when Claude can report its version', POSIX, async (t) => {
+  const data = fixture(t, 'project', { runner(action) {
+    return { status: action === '--version' ? 0 : 127 };
+  } });
+  const install = await data.install('--yes');
+  assert.equal(install.code, 1);
+  assert.match(install.stderr, /MCP was not registered. The runtime and record were retained/);
+  assert.equal(data.manifest().claudeMcp.registered, false);
+  assert.equal(fs.existsSync(data.serverPath), true);
+  assert.deepEqual(data.calls, ['add-json', '--version']);
+});
 
 for (const code of ['ENOEXEC', 'EACCES', 'ENOENT']) {
   test(`a spawn failure (${code}) after a failed registration keeps the record and runtime`, POSIX, async (t) => {
@@ -340,6 +355,24 @@ test('a project record proven stale is dropped even when claude is missing', POS
   assert.equal(install.code, 0, install.stderr);
   assert.match(install.stderr, /claude binary.*was not found/);
   assert.equal(data.manifest().claudeMcp, undefined);
+  assert.deepEqual(data.calls, ['add-json']);
+});
+
+test('checks an existing unregistered runtime before handling a missing Claude binary', POSIX, async (t) => {
+  const data = fixture(t, 'project', { runner: () => ({ status: 1 }) });
+  assert.equal((await data.install('--yes')).code, 1);
+  const record = data.manifest().claudeMcp;
+  assert.equal(record.registered, false);
+  assert.equal(Object.hasOwn(record, 'verificationPending'), false);
+  fs.unlinkSync(data.binaryPath);
+  const intact = await data.install('--yes');
+  assert.equal(intact.code, 0, intact.stderr);
+  assert.match(intact.stderr, /claude binary.*was not found/);
+  fs.unlinkSync(data.runtime);
+  const missing = await data.install('--yes');
+  assert.equal(missing.code, 1);
+  assert.match(missing.stderr, /MCP runtime was missing.*To recover MCP/);
+  assert.deepEqual(data.manifest().claudeMcp, record);
   assert.deepEqual(data.calls, ['add-json']);
 });
 
@@ -960,6 +993,49 @@ test('checks effective configuration if alternate user config remains after an o
   assert.deepEqual(data.calls, ['add-json', 'remove', 'get']);
 });
 
+test('install and doctor require effective user registration when a candidate config has no linmas entry', POSIX, async (t) => {
+  let activeResult = ABSENT;
+  const data = fixture(t, 'global', { runner(action, json) {
+    if (action === 'get') return activeResult;
+    assert.equal(action, 'add-json');
+    data.writeConfig({ linmas: JSON.parse(json) });
+    return { status: 0 };
+  } });
+  fs.writeFileSync(path.join(data.homedir, '.config.json'), '{}');
+  const diagnose = /could not verify which configuration Claude Code uses/;
+  const first = await data.install('--yes');
+  assert.equal(first.code, 1);
+  assert.match(first.stderr, diagnose);
+  assert.equal(data.manifest().claudeMcp.registered, false);
+  assert.equal(data.manifest().claudeMcp.verificationPending, true);
+
+  const userScope = 'User config (available in all your projects)';
+  const effective = (scope, serverPath) => ({
+    status: 0,
+    stdout: `linmas:\n  Scope: ${scope}\n  Status: ✓ Connected\n  Type: stdio\n  Command: node\n  Args: ${serverPath} --stdio\n`
+  });
+  activeResult = effective(userScope, data.serverPath);
+  assert.match((await data.install('--yes')).stdout, /MCP is already registered/);
+  assert.match((await data.doctor()).stdout, /claude MCP: present, runtime present/);
+  const record = data.manifest().claudeMcp;
+  assert.equal(record.registered, true);
+
+  for (const result of [ABSENT, effective(userScope, `${data.serverPath}.backup`), effective('Local config', data.serverPath)]) {
+    activeResult = result;
+    const install = await data.install('--yes');
+    const doctor = await data.doctor();
+    assert.equal(install.code, 1);
+    assert.match(install.stderr, diagnose);
+    assert.doesNotMatch(install.stdout, /MCP is already registered/);
+    assert.equal(doctor.code, 0, doctor.stderr);
+    assert.match(doctor.stdout, /claude MCP: unverified .*runtime present/);
+    assert.match(doctor.stdout, diagnose);
+  }
+  assert.deepEqual(data.manifest().claudeMcp, record);
+  assert.equal(fs.existsSync(data.serverPath), true);
+  assert.deepEqual(data.calls, ['add-json', ...Array(9).fill('get')]);
+});
+
 test('conflicting user configs block install, doctor confirmation and removal', POSIX, async (t) => {
   const data = fixture(t, 'global', { customConfig: true });
   assert.equal((await data.install('--yes')).code, 0);
@@ -976,6 +1052,7 @@ test('conflicting user configs block install, doctor confirmation and removal', 
   assert.match(install.stderr, /existing MCP record and any runtime were retained/);
   assert.equal(doctor.code, 0);
   assert.ok(doctor.stdout.includes(alternate));
+  assert.match(doctor.stdout, /could not verify which configuration Claude Code uses/);
   assert.doesNotMatch(doctor.stdout, /claude MCP: present/);
   assert.doesNotMatch(doctor.stdout, /retained/);
   assert.match(uninstall.stderr, /The runtime and record were retained/);
@@ -1269,9 +1346,15 @@ test('doctor and install guide recovery from an abandoned lock and first publica
   assert.ok(doctor.stdout.includes(lock));
   assert.ok(doctor.stdout.includes(storage));
   assert.match(doctor.stdout, /no registration recorded.*keeping the skills/);
+  assert.equal((await data.install('--dry-run')).code, 0);
+  assert.equal((await data.uninstall('--dry-run')).code, 0);
+  assert.equal(fs.readFileSync(lock, 'utf8'), '999999999\n');
   const locked = await data.install('--yes');
   assert.equal(locked.code, 1);
   assert.ok(locked.stderr.includes(lock));
+  const lockedUninstall = await data.uninstall('--yes');
+  assert.equal(lockedUninstall.code, 1);
+  assert.ok(lockedUninstall.stderr.includes(lock));
   fs.renameSync(lock, path.join(data.base, 'saved-lock'));
   const destination = await data.install('--yes');
   assert.equal(destination.code, 1);

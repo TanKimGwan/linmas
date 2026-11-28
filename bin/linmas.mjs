@@ -145,6 +145,9 @@ async function finishClaudeMcpInstall(args, io, dependencies, target, preview) {
       case 'missing-cli':
         io.stderr.write('Skills are installed. The claude binary on PATH was not found or could not be executed, so Claude Code MCP was not registered. Rerun linmas install after installing Claude Code or making its CLI work on PATH.\n');
         return 0;
+      case 'configuration-unverified':
+        io.stderr.write('Linmas could not verify which configuration Claude Code uses. The runtime and record were retained. Run `claude mcp get linmas` from your home with the same Claude configuration directory, then rerun linmas install.\n');
+        break;
       case 'verification-failed':
         io.stderr.write(`${terminalSafe(`Claude Code MCP could not verify registration in ${target.configPath}. The runtime and record were retained. Check the configuration Claude Code uses for this scope, then rerun linmas install.`)}\n`);
         io.stderr.write('If the entry is absent, run this command directly to see Claude Code’s output:\n');
@@ -397,8 +400,8 @@ async function runScopedUninstall(args, io, dependencies) {
   return finishClaudeMcpUninstall(io, dependencies, mcp, record);
 }
 
-function writeClaudeMcpDoctor(io, target, record, label, showEmpty = true) {
-  const status = claudeMcpStatus(target, record, rootDir);
+function writeClaudeMcpDoctor(io, target, record, label, runner, showEmpty = true) {
+  const status = claudeMcpStatus(target, record, rootDir, runner);
   if (showEmpty || status !== 'no registration recorded') io.stdout.write(`- ${label}: ${terminalSafe(status)}\n`);
   try {
     for (const leftover of claudeMcpLeftovers(target, record)) io.stdout.write(`- ${label}: ${terminalSafe(leftover)}\n`);
@@ -417,7 +420,7 @@ function runScopedDoctor(args, io, dependencies) {
     ? [path.join(root, '.claude', 'skills'), path.join(root, '.codex', 'skills')]
     : [path.join(env.CLAUDE_CONFIG_DIR || path.join(homedir, '.claude'), 'skills'), path.join(env.CODEX_HOME || path.join(homedir, '.codex'), 'skills')];
   io.stdout.write(formatScopedDoctorReport({ manifest, targets, scope, scopeRoot: root, legacyRoots }));
-  writeClaudeMcpDoctor(io, mcpTarget(scope, root, dependencies), manifest.claudeMcp, 'claude MCP');
+  writeClaudeMcpDoctor(io, mcpTarget(scope, root, dependencies), manifest.claudeMcp, 'claude MCP', dependencies.claudeRunner);
   return 0;
 }
 
@@ -511,7 +514,7 @@ export async function run(argv, io = process, dependencies = {}) {
             const project = mcpTarget(recordedScope, projectRoot, dependencies);
             if (project.serverPath === claudeMcp?.server.args[0]) target = project;
           }
-          writeClaudeMcpDoctor(io, target, claudeMcp, `claude MCP (${recordedScope})`, false);
+          writeClaudeMcpDoctor(io, target, claudeMcp, `claude MCP (${recordedScope})`, dependencies.claudeRunner, false);
         } catch {
           io.stdout.write(`- claude MCP (${scope}): could not check scoped manifest\n`);
         }
