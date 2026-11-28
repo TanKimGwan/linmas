@@ -41,7 +41,7 @@ npm install --global linmas@0.9.3
 linmas --version
 ```
 
-Node.js 24 or newer is required. Claude Code MCP registration is available from this source checkout and the next release. The published linmas@0.9.3 installer installs skills only. Codex MCP is installed through the marketplace path. Human review remains required. This release was verified offline and does not establish live provider or production runtime behavior. See [managed skill installation](#install-managed-skills) and the [0.9.0 plugin upgrade guidance](https://github.com/TanKimGwan/linmas/blob/main/releases/0.9.0.md).
+Node.js 24 or newer is required. The published linmas@0.9.3 installer installs skills only. Codex MCP is installed through the marketplace path. Human review remains required. This release was verified offline and does not establish live provider or production runtime behavior. See [managed skill installation](#install-managed-skills) and the [0.9.0 plugin upgrade guidance](https://github.com/TanKimGwan/linmas/blob/main/releases/0.9.0.md).
 
 ### Unreleased changes after 0.9.3
 

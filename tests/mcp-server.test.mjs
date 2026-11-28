@@ -708,7 +708,8 @@ test('MCP capsule proof classifies source filesystem failures', async (t) => {
     return true;
   };
   await t.test('a file in an intermediate path component', async () => {
-    await assert.rejects(create('before.json/child'), invalidPath('ENOTDIR'));
+    // Windows reports a path through a regular file as ENOENT; POSIX reports ENOTDIR.
+    await assert.rejects(create('before.json/child'), invalidPath(process.platform === 'win32' ? 'ENOENT' : 'ENOTDIR'));
   });
   await t.test('capsule loader lstat denied', async (t) => {
     const lstat = fs.lstat;
