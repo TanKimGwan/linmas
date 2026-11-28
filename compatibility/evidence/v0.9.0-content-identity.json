@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "identityKind": "repository-content",
   "identityPath": "compatibility/evidence/v0.9.0-content-identity.json",
-  "generatedAt": "2026-11-17T03:52:28.742Z",
+  "generatedAt": "2026-11-28T06:00:16.669Z",
   "scopeDescription": "Exact regular-file identity for a clean candidate. The identity file is excluded from its own content digest; an external acceptance record binds its full SHA-256 to the final commit.",
   "coveredPaths": [
     ".agents/plugins/marketplace.json",
@@ -54,7 +54,6 @@
       ".github/workflows/generator-generic-ossf-slsa3-publish.yml",
       ".github/workflows/pr-target-guard.yml",
       ".github/workflows/release.yml",
-      ".github/workflows/sync-main-to-dev.yml",
       ".github/workflows/tag-release.yml",
       ".gitignore",
       ".mcp.json",
@@ -200,6 +199,7 @@
       "plugins/linmas/src/core/install-skills.mjs",
       "plugins/linmas/src/core/list-skills.mjs",
       "plugins/linmas/src/core/manifest.mjs",
+      "plugins/linmas/src/core/mcp-runtime.mjs",
       "plugins/linmas/src/core/onboard.mjs",
       "plugins/linmas/src/core/scoped-skills.mjs",
       "plugins/linmas/src/core/skill-catalog.mjs",
@@ -214,6 +214,7 @@
       "plugins/linmas/src/evaluation/validate-case.mjs",
       "plugins/linmas/src/evaluation/validate-result.mjs",
       "plugins/linmas/src/hosts/adapter-contract.mjs",
+      "plugins/linmas/src/hosts/claude-mcp.mjs",
       "plugins/linmas/src/hosts/claude.mjs",
       "plugins/linmas/src/hosts/codex.mjs",
       "plugins/linmas/src/hosts/registry.mjs",
@@ -280,6 +281,7 @@
       "releases/0.9.1.md",
       "releases/0.9.2.md",
       "releases/0.9.3.md",
+      "releases/0.9.4.md",
       "scripts/artifact-integrity.mjs",
       "scripts/bootstrap-github-repo.mjs",
       "scripts/build-codex-plugin.mjs",
@@ -320,6 +322,7 @@
       "src/core/install-skills.mjs",
       "src/core/list-skills.mjs",
       "src/core/manifest.mjs",
+      "src/core/mcp-runtime.mjs",
       "src/core/onboard.mjs",
       "src/core/scoped-skills.mjs",
       "src/core/skill-catalog.mjs",
@@ -334,6 +337,7 @@
       "src/evaluation/validate-case.mjs",
       "src/evaluation/validate-result.mjs",
       "src/hosts/adapter-contract.mjs",
+      "src/hosts/claude-mcp.mjs",
       "src/hosts/claude.mjs",
       "src/hosts/codex.mjs",
       "src/hosts/registry.mjs",
@@ -372,6 +376,7 @@
       "src/review/write-capsule.mjs",
       "tests/build-week-demo.test.mjs",
       "tests/build-week-docs.test.mjs",
+      "tests/claude-mcp-install.test.mjs",
       "tests/claude-provider.test.mjs",
       "tests/clean-evidence-binding.test.mjs",
       "tests/cli-help.test.mjs",
@@ -476,13 +481,13 @@
     },
     {
       "path": ".gitattributes",
-      "bytes": 198,
-      "sha256": "88619341e9f2dbe109575e278288e27e4368f1f50abfabd47eb37ff69760898e"
+      "bytes": 205,
+      "sha256": "f282f6486de7b54823661724cec44fd67d4b3ce57b4bf6ed436c17ac38ad9ee0"
     },
     {
       "path": ".github/dependabot.yml",
-      "bytes": 320,
-      "sha256": "c9d3ba112a208ea51b42a607fa567af732c946d29e92f5b470d7ba5549f0a3ae"
+      "bytes": 322,
+      "sha256": "e1d830c452c38b39cff6ba862f9e4ac17b8aad9b1abb26612c906b471341feb3"
     },
     {
       "path": ".github/ISSUE_TEMPLATE/bug_report.yml",
@@ -506,13 +511,13 @@
     },
     {
       "path": ".github/PULL_REQUEST_TEMPLATE.md",
-      "bytes": 1585,
-      "sha256": "0cf0aefb5553ab4200b67c038819ed0257a60a0408c4098b4583038af7b7cad8"
+      "bytes": 1607,
+      "sha256": "e133fc2fb6efbed4cf1537d60bd9f9317a05d7a2500dd478cf8889fb7198fbe5"
     },
     {
       "path": ".github/REPOSITORY_SETUP.md",
-      "bytes": 4056,
-      "sha256": "bf485ffe178592744acb5ff56505e83acecbb1f9c08a6e04eb158db54e5e1691"
+      "bytes": 4023,
+      "sha256": "2d8afcd86f7df0747d7dcf7099604d83d950a3d27788575139517560f5c7a5e8"
     },
     {
       "path": ".github/SECURITY.md",
@@ -521,43 +526,38 @@
     },
     {
       "path": ".github/workflows/ci.yml",
-      "bytes": 13899,
-      "sha256": "c62310190bbb7b180c0dea926047a8c2d0bcf7e19281d653bc8d9bb35a6501bd"
+      "bytes": 14325,
+      "sha256": "34a10189992af08eacd769d79256203f1c8dd2f0daa125376744aa721a35629f"
     },
     {
       "path": ".github/workflows/evaluation-live.yml",
-      "bytes": 1735,
-      "sha256": "c4f324c3c783e3d3f5adb7e30d97d606440072dae9286b128de89369fb1eeea2"
+      "bytes": 1876,
+      "sha256": "329a5eba6f4a85cc21f0b3d543d01cb6b4cbb0c9b92a8e18c631cd0e089ddb81"
     },
     {
       "path": ".github/workflows/generator-generic-ossf-slsa3-publish.yml",
-      "bytes": 1628,
-      "sha256": "6cbcb8316242234d60a706d575fe73fe5491c316c8fb4fa8892a6834da93fa69"
+      "bytes": 1722,
+      "sha256": "64e28bfbece7f6a4c0b790612042d268a6320cde954d09d881e6efe74d260291"
     },
     {
       "path": ".github/workflows/pr-target-guard.yml",
-      "bytes": 642,
-      "sha256": "63885e3e274deea923f08e1a12a1610156f1d3a306b8d9be32b6b27d01f68fe0"
+      "bytes": 460,
+      "sha256": "d4208a04404a281f4df0b03d4756f301c8eeb3a89bcbc324b709b3096d4f77c9"
     },
     {
       "path": ".github/workflows/release.yml",
-      "bytes": 20583,
-      "sha256": "a73c7a8bc2f60e451574ea7afcca924a97d21b927413cc406604d80e6c5e28a6"
-    },
-    {
-      "path": ".github/workflows/sync-main-to-dev.yml",
-      "bytes": 1963,
-      "sha256": "efbddbfead1e3be58c6e15146995af6de95dc970c96b5cabb78a043708ac392b"
+      "bytes": 21053,
+      "sha256": "50e30f4f5ec9a9bf4e4e53cb51b5a4a725cfe77ed04ea87d6dda9bcfb89d0b7c"
     },
     {
       "path": ".github/workflows/tag-release.yml",
-      "bytes": 15545,
-      "sha256": "2d45656bdb1636932c176857ad09da399e41fbcf10c65e2247b8df6877688f0d"
+      "bytes": 15733,
+      "sha256": "91192647e1930359d628c326dcb2934b9dfa67a1ed12029c2d3e29e37424efc8"
     },
     {
       "path": ".gitignore",
-      "bytes": 804,
-      "sha256": "4534ed3270b4661e8ec682090731aa4ab1ad07305b36008f626b4dc7698f5cdb"
+      "bytes": 847,
+      "sha256": "d5dd0f853aaff6471dbac689bf22596330c15ff469ab9e2c348be2c1a86fc695"
     },
     {
       "path": ".mcp.json",
@@ -597,7 +597,7 @@
     {
       "path": "assets/badges/npm.svg",
       "bytes": 538,
-      "sha256": "5b1de47f8ca0d82ccb4a32c47d5e6e38b4a35c31b6a7706d0a175be502c7af64"
+      "sha256": "86585339390c6ace11b5aad1388792863ebf164ddb2aa98744d8c5d6ed3ffeaf"
     },
     {
       "path": "assets/badges/openai-build-week.svg",
@@ -607,7 +607,7 @@
     {
       "path": "assets/badges/release.svg",
       "bytes": 551,
-      "sha256": "5537f21e1f8491df80bb59d8af9191575f6cdc99b8c1c89fe322cf9d79e8673d"
+      "sha256": "bb03ced54c6c0d1c844a3428ac04e2738f7acaf772e8e4b03bf672a9b6d0a6a8"
     },
     {
       "path": "assets/badges/security.svg",
@@ -631,8 +631,8 @@
     },
     {
       "path": "bin/linmas.mjs",
-      "bytes": 25758,
-      "sha256": "c809249d8b5ab386ca42d37011eea6e698998d560af4cd74aa1e278314158fa5"
+      "bytes": 37727,
+      "sha256": "adc13a685504fb45ee8a20243620bc5355a7ee71fbbaaf921929ef68c6a0dd43"
     },
     {
       "path": "CODE_OF_CONDUCT.md",
@@ -641,8 +641,8 @@
     },
     {
       "path": "CONTRIBUTING.md",
-      "bytes": 2624,
-      "sha256": "d81670448f473cef24dbb9b71f01665f5816693726f48b341bceb74a68cef490"
+      "bytes": 2915,
+      "sha256": "a82f2dedad9bec5a6ee6b27c6fc3e8f21f874f3fecddbceb23e370e9e5b3222c"
     },
     {
       "path": "docs/compatibility/COMPATIBILITY.md",
@@ -916,13 +916,13 @@
     },
     {
       "path": "mcp/ERRORS.md",
-      "bytes": 6434,
-      "sha256": "9ee8b2647b77b0e505912cbfd70ccb3a7a58fc2e6e7d8657fb45d664cc707180"
+      "bytes": 7751,
+      "sha256": "d256518ab83b3e01e22ef1551329aaeb8ef755924147b41e8d7c76047d196900"
     },
     {
       "path": "mcp/server.mjs",
-      "bytes": 57994,
-      "sha256": "0ff689cdb7b7d3d54d12ea8438d2bc81edf4b0b89c0ce13b4a1c5844e7fe200b"
+      "bytes": 65693,
+      "sha256": "5b1aa0dc364457e484e75d1020d8c77efd41a847da7dfe13057c1f031e19eee2"
     },
     {
       "path": "NOTICE",
@@ -937,17 +937,17 @@
     {
       "path": "package-lock.json",
       "bytes": 543,
-      "sha256": "f19f640f5d62dd11b4c88d4300b638329cb8aa88e34ef502aee5585ae2b900a0"
+      "sha256": "bdabbcfcedd1168b6de6a657c4e60210447b779e66af3477b234af15406e8eab"
     },
     {
       "path": "package.json",
       "bytes": 1773,
-      "sha256": "f5763c423aa664b8c6f4aae97c43917ea72f93d5cc4c920b7b4d9c3ac6e40703"
+      "sha256": "0fdcdf2a535a4d049ec0f1ed13dfcc4a9b51169606b5259535031144f8391180"
     },
     {
       "path": "PANDUAN-PENGGUNAAN.md",
-      "bytes": 30863,
-      "sha256": "b63c041508e81578ec58bd4f53e6d3e1ddbf90585694e474341c847b59f09497"
+      "bytes": 37351,
+      "sha256": "fc1bb2a4cfa5ad3c30ba7baa1ffca2f33c5c4fe88d0d623307395d6053f77b17"
     },
     {
       "path": "plugin/assets/linmas-logo-dark.png",
@@ -967,7 +967,7 @@
     {
       "path": "plugins/linmas/.codex-plugin/plugin.json",
       "bytes": 1392,
-      "sha256": "b71a8682d7fdc9397f760eb768d8a2d70ae35a881238eafb16448b40714255f1"
+      "sha256": "927fdb8c4d8c14421ff8e9a70e8e9ddc4a90e52db506451141a1c1b39c47d1ae"
     },
     {
       "path": "plugins/linmas/.mcp.json",
@@ -986,18 +986,18 @@
     },
     {
       "path": "plugins/linmas/mcp/ERRORS.md",
-      "bytes": 6434,
-      "sha256": "9ee8b2647b77b0e505912cbfd70ccb3a7a58fc2e6e7d8657fb45d664cc707180"
+      "bytes": 7751,
+      "sha256": "d256518ab83b3e01e22ef1551329aaeb8ef755924147b41e8d7c76047d196900"
     },
     {
       "path": "plugins/linmas/mcp/server.mjs",
-      "bytes": 57994,
-      "sha256": "0ff689cdb7b7d3d54d12ea8438d2bc81edf4b0b89c0ce13b4a1c5844e7fe200b"
+      "bytes": 65693,
+      "sha256": "5b1aa0dc364457e484e75d1020d8c77efd41a847da7dfe13057c1f031e19eee2"
     },
     {
       "path": "plugins/linmas/package.json",
       "bytes": 1773,
-      "sha256": "f5763c423aa664b8c6f4aae97c43917ea72f93d5cc4c920b7b4d9c3ac6e40703"
+      "sha256": "0fdcdf2a535a4d049ec0f1ed13dfcc4a9b51169606b5259535031144f8391180"
     },
     {
       "path": "plugins/linmas/policies/baseline-appsec.json",
@@ -1031,8 +1031,8 @@
     },
     {
       "path": "plugins/linmas/skills/linmas-cloud-hardening-architect/SKILL.md",
-      "bytes": 13261,
-      "sha256": "0150b19cb5b3c62dac19b826a9fd677d0b621dd8d64dd9252df92848a40388e2"
+      "bytes": 15486,
+      "sha256": "f5de18985792b4fcb6b68718fda44d460806de918bce6c1f3ab1983194c82f34"
     },
     {
       "path": "plugins/linmas/skills/linmas-controls-compliance-reviewer/agents/openai.yaml",
@@ -1051,8 +1051,8 @@
     },
     {
       "path": "plugins/linmas/skills/linmas-controls-compliance-reviewer/SKILL.md",
-      "bytes": 13978,
-      "sha256": "7f2ec6e68e919ff718072e7776cfb1260d8c1a8cab41a5cf86028a5aa7a9ec21"
+      "bytes": 17152,
+      "sha256": "4a559f06835f2840c02e19beec2ae5769078e4d1900acf68817bfacaf1b9fe90"
     },
     {
       "path": "plugins/linmas/skills/linmas-detection-rules-engineer/agents/openai.yaml",
@@ -1071,8 +1071,8 @@
     },
     {
       "path": "plugins/linmas/skills/linmas-detection-rules-engineer/SKILL.md",
-      "bytes": 23403,
-      "sha256": "927efd7f580859ebfb0ae26ca402eaf9419ffa7a597ee9c40bfd2be0050c69bc"
+      "bytes": 25659,
+      "sha256": "8b5ac89784069d85d8eff57b2a816fd55ffe409ef88209b2747a5a33f135a0b8"
     },
     {
       "path": "plugins/linmas/skills/linmas-exploit-validation-specialist/agents/openai.yaml",
@@ -1091,8 +1091,8 @@
     },
     {
       "path": "plugins/linmas/skills/linmas-exploit-validation-specialist/SKILL.md",
-      "bytes": 9605,
-      "sha256": "a7b8e7a2c17a8d3433a6df0d5621e5226f2b15af107d8b470ad0f3285f50396a"
+      "bytes": 12875,
+      "sha256": "3f4e573a377ce8c6e42f314a6e676ac0a4a00ed6e2c2790d8cafb984bfe717b2"
     },
     {
       "path": "plugins/linmas/skills/linmas-incident-triage-lead/agents/openai.yaml",
@@ -1111,8 +1111,8 @@
     },
     {
       "path": "plugins/linmas/skills/linmas-incident-triage-lead/SKILL.md",
-      "bytes": 21005,
-      "sha256": "545c6f427abebd4d81fa593979267d10e9676608514e6908f16ae2fc60ea3408"
+      "bytes": 23444,
+      "sha256": "78a1392a9ef32a7863baaa6ab32c3bf01f66f7e0f6a3f32719e751ce9d5ad261"
     },
     {
       "path": "plugins/linmas/skills/linmas-secure-code-reviewer/agents/openai.yaml",
@@ -1131,8 +1131,8 @@
     },
     {
       "path": "plugins/linmas/skills/linmas-secure-code-reviewer/SKILL.md",
-      "bytes": 25625,
-      "sha256": "75f4015fa86525f84f6c07d6097ab52f5ce7abcced0fcb6995c315e91e8a73e2"
+      "bytes": 27876,
+      "sha256": "4cbe9e078f7ed12acc5be4f43120dbbd76d2ffa492e073ea1e38069b256bcff1"
     },
     {
       "path": "plugins/linmas/skills/linmas-secure-systems-architect/agents/openai.yaml",
@@ -1151,8 +1151,8 @@
     },
     {
       "path": "plugins/linmas/skills/linmas-secure-systems-architect/SKILL.md",
-      "bytes": 19449,
-      "sha256": "b27f72f50eff3a4cb9b24d44d188d3ef05e6f39d796779f95801dd55630355f8"
+      "bytes": 21665,
+      "sha256": "9e4c6c27313cd9836fcf875846da9f8a1047dda1385c4382be547cde48848c3f"
     },
     {
       "path": "plugins/linmas/skills/linmas-security-domain-router/agents/openai.yaml",
@@ -1171,8 +1171,8 @@
     },
     {
       "path": "plugins/linmas/skills/linmas-security-domain-router/SKILL.md",
-      "bytes": 3185,
-      "sha256": "8ad7b06aec5b435c3590cdaec494aadd78e14055343cbc5b389c5d4b2ba6e2cc"
+      "bytes": 4040,
+      "sha256": "5fefe33bc96dc1115aa2207d947e2909472455408fe3574139ddd915323288b4"
     },
     {
       "path": "plugins/linmas/skills/linmas-security-operations-lead/agents/openai.yaml",
@@ -1191,8 +1191,8 @@
     },
     {
       "path": "plugins/linmas/skills/linmas-security-operations-lead/SKILL.md",
-      "bytes": 15886,
-      "sha256": "7039f64c40ea23743f9114c3d051b363e5c29cc5b39dde7726af192f2b8f23d8"
+      "bytes": 18025,
+      "sha256": "d412491086bb573e8a7a0b34fcb6703ddf2a375d10fa8088a1415dc1d7f230f3"
     },
     {
       "path": "plugins/linmas/skills/linmas-smart-contract-reviewer/agents/openai.yaml",
@@ -1211,8 +1211,8 @@
     },
     {
       "path": "plugins/linmas/skills/linmas-smart-contract-reviewer/SKILL.md",
-      "bytes": 24582,
-      "sha256": "a3e667f57ccc9a71b8021ee6f3a04c51b866ad6b979bc1bf0351a78ba0544c25"
+      "bytes": 27814,
+      "sha256": "f3737273524c5050ea73a9604321d193109f3cbce0eb17d8841c67961b5e86a6"
     },
     {
       "path": "plugins/linmas/skills/linmas-threat-research-analyst/agents/openai.yaml",
@@ -1231,18 +1231,18 @@
     },
     {
       "path": "plugins/linmas/skills/linmas-threat-research-analyst/SKILL.md",
-      "bytes": 13040,
-      "sha256": "c9a0126d356e7ccc20f1cfcd63e2fd1592e98015fc226c0eaa402d43c7d081f9"
+      "bytes": 15179,
+      "sha256": "cfb15aaaf2294c83382e4a4756634eacd69c92b1b0490b570349a2724dc2546f"
     },
     {
       "path": "plugins/linmas/src/cli/parse-args.mjs",
-      "bytes": 8183,
-      "sha256": "d31bdcade2669e8d452a43383ff5e366e2f6af6f1a145f9b22daa7772e34a777"
+      "bytes": 8241,
+      "sha256": "ce73ff81ec7f7452e6640274236a189591d8ec90b7c593834f410f2daf7bbc7f"
     },
     {
       "path": "plugins/linmas/src/cli/usage.mjs",
-      "bytes": 1358,
-      "sha256": "619f506e27e079c3688299d3d4a71771f26a90fdb34badc0679ec0a2018fc7a2"
+      "bytes": 1552,
+      "sha256": "de4061c939284d5b4f098b376c83964794c910af8dcbacceef3425ad78a10e06"
     },
     {
       "path": "plugins/linmas/src/core/detect-hosts.mjs",
@@ -1271,8 +1271,13 @@
     },
     {
       "path": "plugins/linmas/src/core/manifest.mjs",
-      "bytes": 9850,
-      "sha256": "60fc8262dd787ad43eeba03c64c74b6a21a11a70bbcfe95635d0c3f5409ee855"
+      "bytes": 12064,
+      "sha256": "a13572929c08fd4bc65d7a2a8f65c527d23b31904365c58bb5c0b2972d76a4a8"
+    },
+    {
+      "path": "plugins/linmas/src/core/mcp-runtime.mjs",
+      "bytes": 145,
+      "sha256": "43d6c991088c10ff03eefc38b5a83dfd95d2d8a1cfa80a57c078fdd7d4942caa"
     },
     {
       "path": "plugins/linmas/src/core/onboard.mjs",
@@ -1281,8 +1286,8 @@
     },
     {
       "path": "plugins/linmas/src/core/scoped-skills.mjs",
-      "bytes": 57744,
-      "sha256": "029594cd5e0ef7928342b6a233570e560c3d6b0f51738466f6d80e26108c7c4a"
+      "bytes": 58860,
+      "sha256": "64c3c3d1d935b82dbb984f294f068007a8f9ef5032a6d4faaf9b2668c8daa4f1"
     },
     {
       "path": "plugins/linmas/src/core/skill-catalog.mjs",
@@ -1296,8 +1301,8 @@
     },
     {
       "path": "plugins/linmas/src/core/uninstall-skills.mjs",
-      "bytes": 21744,
-      "sha256": "ed78f4d24621e8f7835940b9b45b8e6b0a4b6996124f6a5a50187d60ad015e14"
+      "bytes": 21893,
+      "sha256": "5b1e77f9bfa92794b25a06209bdfe68976237ee2512b37a7f8923939af587f4a"
     },
     {
       "path": "plugins/linmas/src/core/version.mjs",
@@ -1343,6 +1348,11 @@
       "path": "plugins/linmas/src/hosts/adapter-contract.mjs",
       "bytes": 1620,
       "sha256": "a6e50301b86a04e0e90bcad740960496a0fcd5f4e82a8a812fb157143e393698"
+    },
+    {
+      "path": "plugins/linmas/src/hosts/claude-mcp.mjs",
+      "bytes": 33580,
+      "sha256": "11b3662d1eb2d78142b7ffd3c66f7ff31d1717d9c74b1f170b64d0e41a65f249"
     },
     {
       "path": "plugins/linmas/src/hosts/claude.mjs",
@@ -1396,8 +1406,8 @@
     },
     {
       "path": "plugins/linmas/src/proof/load-codex-scan.mjs",
-      "bytes": 9228,
-      "sha256": "cd0b1a8da1593b40ab360edef770b7d1918070875abec79076d40826ccb2e1a1"
+      "bytes": 8543,
+      "sha256": "f3532b027283916c6d4d4654871590accadcdb92c7e548bbb70c6c0876da32aa"
     },
     {
       "path": "plugins/linmas/src/proof/load-evidence.mjs",
@@ -1436,8 +1446,8 @@
     },
     {
       "path": "plugins/linmas/src/proof/write-bundle.mjs",
-      "bytes": 13695,
-      "sha256": "73d0fe526f50225f656cbf62b89d21723b8ca787a55c3bc07a5973443b7e5ff8"
+      "bytes": 21494,
+      "sha256": "9d32eb45a05573f93158fef451a48890055fe8ad264a124dbd3f945695a5f200"
     },
     {
       "path": "plugins/linmas/src/providers/claude-api.mjs",
@@ -1461,8 +1471,8 @@
     },
     {
       "path": "plugins/linmas/src/providers/registry.mjs",
-      "bytes": 12202,
-      "sha256": "b713a2f972cf1be2441d26f3690106daef1429100398fe5d8c654daa45325263"
+      "bytes": 12201,
+      "sha256": "c2cbe7c6ee16fe00405776fde89fa7e0ac6d39e4847f1b2907567bd72c021c4f"
     },
     {
       "path": "plugins/linmas/src/review/build-capsule.mjs",
@@ -1501,8 +1511,8 @@
     },
     {
       "path": "plugins/linmas/src/review/public-error.mjs",
-      "bytes": 9141,
-      "sha256": "4ae77035bc49324fbdb49175639a14be25e079e54a5f15b493553e0e93165b7e"
+      "bytes": 9329,
+      "sha256": "49f55b85d0229d7f139f0d23627eb393ed70aa153a7ce9b36129ac845b269bbd"
     },
     {
       "path": "plugins/linmas/src/review/router.mjs",
@@ -1541,8 +1551,8 @@
     },
     {
       "path": "README.md",
-      "bytes": 41606,
-      "sha256": "e9cf33ee170c60fcc24f4dd414b45bf59857e750d606e68b6599b236dd7da8c9"
+      "bytes": 50420,
+      "sha256": "ce288909a788628511e82a6f2457c86b347c9993783fe1679a5d1f854f5adf38"
     },
     {
       "path": "releases/0.1.1.md",
@@ -1675,19 +1685,24 @@
       "sha256": "aee70de2110ce12dfcf434e69b58f5cc5c2b9e845e6cf2c83f6823f8ff6923c4"
     },
     {
+      "path": "releases/0.9.4.md",
+      "bytes": 6062,
+      "sha256": "88c63e88f70c9842df3d45b23e85cde9f08fdb94fb78cb3a9743c96f5994d2f9"
+    },
+    {
       "path": "scripts/artifact-integrity.mjs",
       "bytes": 20110,
       "sha256": "0d0c4190e4e1bc8f2168856500dd23387ea5274c32aec1866e2ec43996ceb1da"
     },
     {
       "path": "scripts/bootstrap-github-repo.mjs",
-      "bytes": 4647,
-      "sha256": "874f7e1813e21b97c622cef6d687f764c5f26ee24f313b02930bdf23b0125e11"
+      "bytes": 3828,
+      "sha256": "cd771907602e079f4baa134bd5b9e37bfe95000883945ec8dca67d286fff98ae"
     },
     {
       "path": "scripts/build-codex-plugin.mjs",
-      "bytes": 16374,
-      "sha256": "d99ed781ccbaba074657ccbd3d34047e0aaf98d7524a7a1314ece5443400fc57"
+      "bytes": 16437,
+      "sha256": "a3a5ab52b9b7fb38f6d7aebc33342101652e3be132b7f908eb1dab90162c37a1"
     },
     {
       "path": "scripts/child-environment.mjs",
@@ -1781,68 +1796,68 @@
     },
     {
       "path": "skills/linmas-cloud-hardening-architect/SKILL.md",
-      "bytes": 13261,
-      "sha256": "0150b19cb5b3c62dac19b826a9fd677d0b621dd8d64dd9252df92848a40388e2"
+      "bytes": 15486,
+      "sha256": "f5de18985792b4fcb6b68718fda44d460806de918bce6c1f3ab1983194c82f34"
     },
     {
       "path": "skills/linmas-controls-compliance-reviewer/SKILL.md",
-      "bytes": 13978,
-      "sha256": "7f2ec6e68e919ff718072e7776cfb1260d8c1a8cab41a5cf86028a5aa7a9ec21"
+      "bytes": 17152,
+      "sha256": "4a559f06835f2840c02e19beec2ae5769078e4d1900acf68817bfacaf1b9fe90"
     },
     {
       "path": "skills/linmas-detection-rules-engineer/SKILL.md",
-      "bytes": 23403,
-      "sha256": "927efd7f580859ebfb0ae26ca402eaf9419ffa7a597ee9c40bfd2be0050c69bc"
+      "bytes": 25659,
+      "sha256": "8b5ac89784069d85d8eff57b2a816fd55ffe409ef88209b2747a5a33f135a0b8"
     },
     {
       "path": "skills/linmas-exploit-validation-specialist/SKILL.md",
-      "bytes": 9605,
-      "sha256": "a7b8e7a2c17a8d3433a6df0d5621e5226f2b15af107d8b470ad0f3285f50396a"
+      "bytes": 12875,
+      "sha256": "3f4e573a377ce8c6e42f314a6e676ac0a4a00ed6e2c2790d8cafb984bfe717b2"
     },
     {
       "path": "skills/linmas-incident-triage-lead/SKILL.md",
-      "bytes": 21005,
-      "sha256": "545c6f427abebd4d81fa593979267d10e9676608514e6908f16ae2fc60ea3408"
+      "bytes": 23444,
+      "sha256": "78a1392a9ef32a7863baaa6ab32c3bf01f66f7e0f6a3f32719e751ce9d5ad261"
     },
     {
       "path": "skills/linmas-secure-code-reviewer/SKILL.md",
-      "bytes": 25625,
-      "sha256": "75f4015fa86525f84f6c07d6097ab52f5ce7abcced0fcb6995c315e91e8a73e2"
+      "bytes": 27876,
+      "sha256": "4cbe9e078f7ed12acc5be4f43120dbbd76d2ffa492e073ea1e38069b256bcff1"
     },
     {
       "path": "skills/linmas-secure-systems-architect/SKILL.md",
-      "bytes": 19449,
-      "sha256": "b27f72f50eff3a4cb9b24d44d188d3ef05e6f39d796779f95801dd55630355f8"
+      "bytes": 21665,
+      "sha256": "9e4c6c27313cd9836fcf875846da9f8a1047dda1385c4382be547cde48848c3f"
     },
     {
       "path": "skills/linmas-security-domain-router/SKILL.md",
-      "bytes": 3185,
-      "sha256": "8ad7b06aec5b435c3590cdaec494aadd78e14055343cbc5b389c5d4b2ba6e2cc"
+      "bytes": 4040,
+      "sha256": "5fefe33bc96dc1115aa2207d947e2909472455408fe3574139ddd915323288b4"
     },
     {
       "path": "skills/linmas-security-operations-lead/SKILL.md",
-      "bytes": 15886,
-      "sha256": "7039f64c40ea23743f9114c3d051b363e5c29cc5b39dde7726af192f2b8f23d8"
+      "bytes": 18025,
+      "sha256": "d412491086bb573e8a7a0b34fcb6703ddf2a375d10fa8088a1415dc1d7f230f3"
     },
     {
       "path": "skills/linmas-smart-contract-reviewer/SKILL.md",
-      "bytes": 24582,
-      "sha256": "a3e667f57ccc9a71b8021ee6f3a04c51b866ad6b979bc1bf0351a78ba0544c25"
+      "bytes": 27814,
+      "sha256": "f3737273524c5050ea73a9604321d193109f3cbce0eb17d8841c67961b5e86a6"
     },
     {
       "path": "skills/linmas-threat-research-analyst/SKILL.md",
-      "bytes": 13040,
-      "sha256": "c9a0126d356e7ccc20f1cfcd63e2fd1592e98015fc226c0eaa402d43c7d081f9"
+      "bytes": 15179,
+      "sha256": "cfb15aaaf2294c83382e4a4756634eacd69c92b1b0490b570349a2724dc2546f"
     },
     {
       "path": "src/cli/parse-args.mjs",
-      "bytes": 8183,
-      "sha256": "d31bdcade2669e8d452a43383ff5e366e2f6af6f1a145f9b22daa7772e34a777"
+      "bytes": 8241,
+      "sha256": "ce73ff81ec7f7452e6640274236a189591d8ec90b7c593834f410f2daf7bbc7f"
     },
     {
       "path": "src/cli/usage.mjs",
-      "bytes": 1358,
-      "sha256": "619f506e27e079c3688299d3d4a71771f26a90fdb34badc0679ec0a2018fc7a2"
+      "bytes": 1552,
+      "sha256": "de4061c939284d5b4f098b376c83964794c910af8dcbacceef3425ad78a10e06"
     },
     {
       "path": "src/core/detect-hosts.mjs",
@@ -1871,8 +1886,13 @@
     },
     {
       "path": "src/core/manifest.mjs",
-      "bytes": 9850,
-      "sha256": "60fc8262dd787ad43eeba03c64c74b6a21a11a70bbcfe95635d0c3f5409ee855"
+      "bytes": 12064,
+      "sha256": "a13572929c08fd4bc65d7a2a8f65c527d23b31904365c58bb5c0b2972d76a4a8"
+    },
+    {
+      "path": "src/core/mcp-runtime.mjs",
+      "bytes": 145,
+      "sha256": "43d6c991088c10ff03eefc38b5a83dfd95d2d8a1cfa80a57c078fdd7d4942caa"
     },
     {
       "path": "src/core/onboard.mjs",
@@ -1881,8 +1901,8 @@
     },
     {
       "path": "src/core/scoped-skills.mjs",
-      "bytes": 57744,
-      "sha256": "029594cd5e0ef7928342b6a233570e560c3d6b0f51738466f6d80e26108c7c4a"
+      "bytes": 58860,
+      "sha256": "64c3c3d1d935b82dbb984f294f068007a8f9ef5032a6d4faaf9b2668c8daa4f1"
     },
     {
       "path": "src/core/skill-catalog.mjs",
@@ -1896,8 +1916,8 @@
     },
     {
       "path": "src/core/uninstall-skills.mjs",
-      "bytes": 21744,
-      "sha256": "ed78f4d24621e8f7835940b9b45b8e6b0a4b6996124f6a5a50187d60ad015e14"
+      "bytes": 21893,
+      "sha256": "5b1e77f9bfa92794b25a06209bdfe68976237ee2512b37a7f8923939af587f4a"
     },
     {
       "path": "src/core/version.mjs",
@@ -1943,6 +1963,11 @@
       "path": "src/hosts/adapter-contract.mjs",
       "bytes": 1620,
       "sha256": "a6e50301b86a04e0e90bcad740960496a0fcd5f4e82a8a812fb157143e393698"
+    },
+    {
+      "path": "src/hosts/claude-mcp.mjs",
+      "bytes": 33580,
+      "sha256": "11b3662d1eb2d78142b7ffd3c66f7ff31d1717d9c74b1f170b64d0e41a65f249"
     },
     {
       "path": "src/hosts/claude.mjs",
@@ -1996,8 +2021,8 @@
     },
     {
       "path": "src/proof/load-codex-scan.mjs",
-      "bytes": 9228,
-      "sha256": "cd0b1a8da1593b40ab360edef770b7d1918070875abec79076d40826ccb2e1a1"
+      "bytes": 8543,
+      "sha256": "f3532b027283916c6d4d4654871590accadcdb92c7e548bbb70c6c0876da32aa"
     },
     {
       "path": "src/proof/load-evidence.mjs",
@@ -2036,8 +2061,8 @@
     },
     {
       "path": "src/proof/write-bundle.mjs",
-      "bytes": 13695,
-      "sha256": "73d0fe526f50225f656cbf62b89d21723b8ca787a55c3bc07a5973443b7e5ff8"
+      "bytes": 21494,
+      "sha256": "9d32eb45a05573f93158fef451a48890055fe8ad264a124dbd3f945695a5f200"
     },
     {
       "path": "src/providers/claude-api.mjs",
@@ -2061,8 +2086,8 @@
     },
     {
       "path": "src/providers/registry.mjs",
-      "bytes": 12202,
-      "sha256": "b713a2f972cf1be2441d26f3690106daef1429100398fe5d8c654daa45325263"
+      "bytes": 12201,
+      "sha256": "c2cbe7c6ee16fe00405776fde89fa7e0ac6d39e4847f1b2907567bd72c021c4f"
     },
     {
       "path": "src/review/build-capsule.mjs",
@@ -2101,8 +2126,8 @@
     },
     {
       "path": "src/review/public-error.mjs",
-      "bytes": 9141,
-      "sha256": "4ae77035bc49324fbdb49175639a14be25e079e54a5f15b493553e0e93165b7e"
+      "bytes": 9329,
+      "sha256": "49f55b85d0229d7f139f0d23627eb393ed70aa153a7ce9b36129ac845b269bbd"
     },
     {
       "path": "src/review/router.mjs",
@@ -2133,6 +2158,11 @@
       "path": "tests/build-week-docs.test.mjs",
       "bytes": 8996,
       "sha256": "1aa27b0c2462e557c7cf395e378781785dd06e918f18934861882af97a80eb38"
+    },
+    {
+      "path": "tests/claude-mcp-install.test.mjs",
+      "bytes": 73810,
+      "sha256": "46f8251b87333f07840a5f06f9e4cc716312351e737327022700fbc797bdd66f"
     },
     {
       "path": "tests/claude-provider.test.mjs",
@@ -2181,8 +2211,8 @@
     },
     {
       "path": "tests/codex-proof-adapter.test.mjs",
-      "bytes": 6128,
-      "sha256": "5b64d46b91c11bddc2c2abe3426de4f42bf3f487de1720cb3bc206fd31806f7d"
+      "bytes": 23682,
+      "sha256": "e61d6712b1c00d0ccf11bbd839dfcbad8934118af72a0f850f2f9fc6b5256879"
     },
     {
       "path": "tests/codex-provider.test.mjs",
@@ -2246,8 +2276,8 @@
     },
     {
       "path": "tests/github-workflows.test.mjs",
-      "bytes": 26634,
-      "sha256": "379ecb16ef9220037ffd7408fdf807fcbcdf1ca1310fcb22980cd766df9ee156"
+      "bytes": 29260,
+      "sha256": "41cde0eb931ebeff9aaa9b3bc3e3d4e179c612645d3edab8b5f46dad90bc162b"
     },
     {
       "path": "tests/helpers/compatibility-evidence-fixture.mjs",
@@ -2271,8 +2301,8 @@
     },
     {
       "path": "tests/helpers/workspace-accounting-cases.py",
-      "bytes": 8261,
-      "sha256": "c55f781a9cf71ec41dac241ce3b15e5a878b99aa9ac9d2dc603f1f6e8a0e4cd8"
+      "bytes": 8565,
+      "sha256": "c5d677f2293d66fe48e85a4b297fffbc787eee38ca4b7ca58dc1d5ca525ae177"
     },
     {
       "path": "tests/host-expansion-gate.test.mjs",
@@ -2351,8 +2381,8 @@
     },
     {
       "path": "tests/mcp-server.test.mjs",
-      "bytes": 64657,
-      "sha256": "14459eed60f00866b4e99de6032fa450968d2e7e8bd43b22d8ebf236d1e426b2"
+      "bytes": 75617,
+      "sha256": "3476389233f0e07035af794115a9512eda7cf46d694d15af9030a45e1dfff4b3"
     },
     {
       "path": "tests/parse-args.test.mjs",
@@ -2411,8 +2441,8 @@
     },
     {
       "path": "tests/proof-write-race.test.mjs",
-      "bytes": 18525,
-      "sha256": "b8d5f66253a6374fe14bbb79d2ee69eeb87baa78e0a762913ac2222d5dbc4954"
+      "bytes": 30894,
+      "sha256": "183badcbf905857a02aa58b3f46deb184738d21d404dd7092d22345b51aa3b6e"
     },
     {
       "path": "tests/provider-parity.test.mjs",
@@ -2426,8 +2456,8 @@
     },
     {
       "path": "tests/public-error.test.mjs",
-      "bytes": 8116,
-      "sha256": "6bcb995f328fc69a48b7f8154b57ca1d96b154d99da9071dc8e2abb0b7aca45c"
+      "bytes": 8562,
+      "sha256": "56898ef9a61d105b2bd0b36932b191fc02ce9446f160db6fc155c9a8e5448cf0"
     },
     {
       "path": "tests/registry-result.test.mjs",
@@ -2471,8 +2501,8 @@
     },
     {
       "path": "tests/review-provider-parity.test.mjs",
-      "bytes": 4646,
-      "sha256": "a2b8f2f86875ae5e1b5a172e27b99006b2acbfd0505aeccdec9985bd68a8779e"
+      "bytes": 5675,
+      "sha256": "8f931f5521bc95c86264a69cfd704856f0dd59dd0e5ab1a8a42f407e32ab2d1c"
     },
     {
       "path": "tests/review-run.test.mjs",
@@ -2546,9 +2576,9 @@
     },
     {
       "path": "USAGE.md",
-      "bytes": 30906,
-      "sha256": "4b1e96755ff5e495d6c50959d4e9d86cf58016fa6f3789efb9fc081875bd5d4c"
+      "bytes": 37044,
+      "sha256": "cbb0780d8c94b93996371dad952cb27d618d61bb769f6171b27db1ba34bb4cf0"
     }
   ],
-  "contentDigest": "16975a631e3512b0cb5e9d458ce34c20f52360791023ded4e20346ee84714e66"
+  "contentDigest": "453cee6cb5b5fbd4489b83384c70cbabcb7b8db2a5c627ba37f127182d8864c3"
 }

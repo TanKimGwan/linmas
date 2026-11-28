@@ -26,14 +26,14 @@ Package npm dan marketplace Codex adalah dua jalur distribusi terpisah. Instalas
 
 ## Kompatibilitas AI agent
 
-[Kebijakan bukti kompatibilitas](docs/compatibility/COMPATIBILITY.md) menetapkan batas klaim per operasi. [Identitas konten clean](compatibility/evidence/v0.9.0-content-identity.json) akan diregenerasi untuk konten final; file itu sendiri belum merupakan clean acceptance. Acceptance record eksternal, yang belum dibuat, harus mengikat SHA commit final, status Git clean, artefak package dan plugin yang diukur, serta evidence disposition. Deteksi instalasi bukan bukti conformance runtime. Branch ini merupakan kandidat 0.9.0 yang belum dirilis; contoh instalasi yang dipin ke 0.8.0 tetap merujuk rilis sebelumnya.
+[Kebijakan bukti kompatibilitas](docs/compatibility/COMPATIBILITY.md) menetapkan batas klaim per operasi. [Identitas konten clean](compatibility/evidence/v0.9.0-content-identity.json) terikat pada revisi tertentu. Clean acceptance memerlukan catatan terpisah yang mengikat SHA commit final, status Git clean, artefak paket dan plugin yang diukur, serta status penerimaan bukti. Lihat [catatan rilis 0.9.4](releases/0.9.4.md) untuk batas verifikasi.
 
 Codex adalah integrasi native utama dan jalur referensi untuk OpenAI Build Week 2026. Linmas tetap compatible dengan agent lain melalui managed installation yang diverifikasi atau instruksi Markdown portabel:
 
 | AI agent atau surface | Tingkat kompatibilitas | Surface Linmas yang tersedia |
 | --- | --- | --- |
 | Codex | **Utama / native** | Plugin Git marketplace, sebelas skill, tujuh native MCP tool, managed skill directory, dan review melalui provider Codex. |
-| Claude Code | **Adapter instalasi terkelola** | Installer mengelola sebelas skill. Registrasi MCP opsional tersedia dari source checkout dan pada rilis berikutnya. Provider Claude API adalah integrasi terpisah. Dukungan form elicitation di Claude Code masih belum diverifikasi. |
+| Claude Code | **Adapter instalasi terkelola** | Installer mengelola sebelas skill. Sejak 0.9.4, installer juga dapat mendaftarkan MCP melalui CLI Claude Code. Provider Claude API adalah integrasi terpisah. Dukungan form elicitation di Claude Code masih belum diverifikasi. |
 | Gemini CLI dan AI coding agent lain | **Portabel / manual** | Import atau adaptasi instruksi `skills/linmas-*/SKILL.md` jika agent mendukung project instruction atau user instruction yang setara. Belum ada installer, provider adapter, registrasi MCP, atau klaim parity khusus Gemini. |
 
 Kompatibilitas portabel mencakup isi instruksi defensif, bukan instalasi otomatis atau perilaku runtime yang identik. Human review, otorisasi, dan safety boundary Linmas tetap berlaku pada setiap host.
@@ -70,21 +70,21 @@ node bin/linmas.mjs review --skill linmas-secure-code-reviewer --input patch.dif
 Untuk instalasi CLI global:
 
 ```bash
-npm install --global linmas@0.8.0
+npm install --global linmas@0.9.4
 linmas list
 ```
 
 Untuk menjalankan sekali tanpa instalasi global:
 
 ```bash
-npx --yes linmas@0.8.0 list
-npx --yes linmas@0.8.0 review --skill linmas-secure-code-reviewer --input patch.diff
+npx --yes linmas@0.9.4 list
+npx --yes linmas@0.9.4 review --skill linmas-secure-code-reviewer --input patch.diff
 ```
 
 Untuk dependency lokal project:
 
 ```bash
-npm install --save-dev linmas@0.8.0
+npm install --save-dev linmas@0.9.4
 npx linmas list
 ```
 
@@ -107,17 +107,17 @@ Ini adalah **marketplace repository GitHub publik**, bukan entri pada katalog gl
 Pada setiap komputer yang akan menggunakan Linmas, jalankan:
 
 ```bash
-codex plugin marketplace add TanKimGwan/linmas --ref v0.8.0
+codex plugin marketplace add TanKimGwan/linmas --ref v0.9.4
 codex plugin add linmas@linmas
 codex plugin list
 ```
 
 Setelah itu, tutup Codex sepenuhnya, buka kembali, lalu buat task baru. Jika plugin belum muncul, pastikan komputer tersebut memiliki Git, Node.js 24+, dan akses jaringan ke GitHub. Publikasi ke Plugins Directory resmi adalah proses terpisah yang memerlukan submission, review, dan approval OpenAI. Publikasi di GitHub dan npm tidak otomatis membuat Linmas muncul di katalog global tersebut.
 
-Untuk release immutable yang reproducible, gunakan ref `v0.8.0`:
+Untuk release immutable yang reproducible, gunakan ref `v0.9.4`:
 
 ```bash
-codex plugin marketplace add TanKimGwan/linmas --ref v0.8.0
+codex plugin marketplace add TanKimGwan/linmas --ref v0.9.4
 codex plugin add linmas@linmas
 ```
 
@@ -151,7 +151,7 @@ Native MCP server menyediakan tepat tujuh tool:
 
 Setelah `linmas_review_execute` mengembalikan hasil, teruskan `reviewReference.handle` sebagai `review_handle` dan `reviewReference.capsuleDigest` sebagai `capsule_digest` ke `linmas_review_decide`. Jangan mengirim `review_result` dari caller; flow keputusan menggunakan reference process-local dan digest yang harus sama persis.
 
-Dari source checkout ini, `linmas_proof_create` menerima file capsule atau direktori sealed scan Codex Security sebagai `source_path`. Setelah penulisan bundle dimulai, pemanggilan dapat melewati `timeout_ms`. Lihat [kontrak error MCP](mcp/ERRORS.md) untuk batas dan kode error-nya.
+Sejak 0.9.4, `linmas_proof_create` menerima file capsule atau direktori sealed scan Codex Security sebagai `source_path`. Setelah penulisan bundle dimulai, pemanggilan dapat melewati `timeout_ms`. Lihat [kontrak error MCP](mcp/ERRORS.md) untuk batas dan kode error-nya.
 
 Untuk me-refresh instalasi marketplace yang mengikuti ref bergerak seperti
 `main`, jalankan:
@@ -164,11 +164,12 @@ codex plugin list --json
 ```
 
 `marketplace upgrade` hanya me-refresh ref yang sudah dikonfigurasi; perintah
-itu tidak mengubah ref immutable `v0.7.0`, dan `marketplace add` kedua dengan
-`--ref v0.8.0` akan ditolak selama source lama masih terdaftar. Untuk migrasi
-marketplace yang dipin ke `v0.7.0`, hapus plugin terpasang dan marketplace lama,
-tambahkan ulang dengan `--ref v0.8.0`, pasang plugin lagi, lalu verifikasi ref
-dan versi terpasang sesuai [migrasi release 0.8.0](releases/0.8.0.md#upgrade-070--080).
+itu tidak mengubah ref immutable `v0.7.0` atau tag lainnya. Perintah
+`marketplace add` kedua dengan `--ref v0.9.4` akan ditolak selama sumber lama
+masih terdaftar. Untuk pindah dari ref `v0.7.0`, `v0.8.0`, `v0.9.2`, atau
+`v0.9.3`, hapus plugin dan marketplace lama, tambahkan ulang dengan
+`--ref v0.9.4`, pasang kembali plugin, lalu periksa ref dan versi terpasang.
+Migrasi terdahulu tercatat di [catatan rilis 0.8.0](releases/0.8.0.md#upgrade-070--080).
 Selalu restart Codex dan buat task baru setelah verifikasi.
 
 Untuk menghapusnya:
@@ -182,13 +183,13 @@ Ini adalah instalasi plugin marketplace Codex. Linmas tidak otomatis muncul di k
 
 ## Instalasi managed skill dengan Linmas
 
-Paket npm 0.9.3 hanya memasang skill. Jalankan `npx --yes linmas@0.9.3 install` untuk membuka wizard interaktif. Untuk memilih scope project dan metode secara eksplisit:
+Jalankan `npx --yes linmas@0.9.4 install` untuk membuka wizard interaktif. Untuk memilih scope project dan metode secara eksplisit:
 
 ```bash
-npx --yes linmas@0.9.3 install --skill linmas-secure-code-reviewer --agent claude --scope project --project "$PWD" --method symlink --yes
+npx --yes linmas@0.9.4 install --skill linmas-secure-code-reviewer --agent claude --scope project --project "$PWD" --method symlink --yes
 ```
 
-Dari source checkout ini, installer native mengelola skill untuk Claude Code dan Codex pada scope project atau home pengguna. `--project` harus menunjuk direktori yang sudah ada. Scope project menulis di direktori itu; scope global menulis di home dan berbeda dari pemasangan executable npm global.
+Installer native mengelola skill untuk Claude Code dan Codex pada scope project atau home pengguna. `--project` harus menunjuk direktori yang sudah ada. Scope project menulis di direktori itu; scope global menulis di home dan berbeda dari pemasangan executable npm global.
 
 Lihat preview instalasi project dengan symlink, lalu konfirmasi:
 
@@ -209,7 +210,7 @@ node bin/linmas.mjs uninstall --skill linmas-secure-code-reviewer --agent claude
 
 Edit lokal dan file tanpa catatan ownership Linmas yang valid akan dipertahankan. `--yes` mengonfirmasi preview, termasuk registrasi MCP. Penggantian file yang diubah atau unmanaged memerlukan konfirmasi backup interaktif. Gunakan `--no-mcp` untuk memasang skill saja atau `--dry-run` untuk melihat preview. Jika percobaan registrasi gagal, skill yang sudah dipasang tetap tersedia. Kode keluar bergantung pada jenis kegagalan yang dijelaskan di bawah. Jika entri MCP `linmas` sudah ada di luar pengelolaan Linmas, perintah install mempertahankan entri, melaporkan konflik, dan keluar dengan kode nonnol saat setup MCP dikonfirmasi. Gunakan `--no-mcp` untuk memasang skill tanpa memeriksa entri tersebut. Pasang plugin MCP Codex melalui marketplace.
 
-Dari source checkout ini dan pada rilis berikutnya, installer menawarkan registrasi server stdio `linmas` melalui CLI Claude Code. Scope global Linmas memakai scope `user` Claude. Scope `project` menambahkan entri ke `.mcp.json` di proyek dan Claude Code mungkin meminta persetujuan. Installer menyalin runtime ke direktori privat di bawah `.agents` dan mendaftarkan path absolut ke `.agents/linmas-mcp/mcp/server.mjs`. Claude Code menjalankan server dengan `node` dari PATH-nya.
+Sejak 0.9.4, installer menawarkan registrasi server stdio `linmas` melalui CLI Claude Code. Scope global Linmas memakai scope `user` Claude. Scope `project` menambahkan entri ke `.mcp.json` di proyek dan Claude Code mungkin meminta persetujuan. Installer menyalin runtime ke direktori privat di bawah `.agents` dan mendaftarkan path absolut ke `.agents/linmas-mcp/mcp/server.mjs`. Claude Code menjalankan server dengan `node` dari PATH-nya.
 
 Pada setup pertama dengan konfigurasi yang tidak ambigu, install mempertahankan skill tanpa menyisakan runtime atau catatan MCP dan keluar dengan kode 0 jika `claude` tidak ada di PATH atau spawn gagal dengan `ENOENT`, `ENOEXEC`, atau `EACCES`. Hasil yang sama berlaku jika `add-json` keluar dengan kode 126 atau 127 tanpa mendaftarkan entri, lalu probe `claude --version` juga gagal dijalankan atau keluar dengan kode 126 atau 127. Jalankan ulang `linmas install` setelah Claude Code berfungsi. Jika percobaan registrasi gagal saat catatan MCP dan runtime yang utuh sudah ada, install mempertahankan keduanya dan keluar dengan kode 0 hanya jika `claude` tidak ditemukan di PATH atau spawn gagal dengan `ENOENT`. Kegagalan registrasi lainnya keluar dengan kode bukan nol dan mempertahankan runtime serta catatan. Install tetap memeriksa runtime yang tercatat saat `claude` tidak ditemukan dan mencetak langkah pemulihan jika runtime berubah, diganti, atau hilang. Jika install memastikan runtime dan entri pada scope yang dipilih sama-sama sudah hilang, catatan usang dihapus tanpa langkah pemulihan. Untuk scope global, konfigurasi user harus dapat dipastikan.
 
@@ -271,7 +272,7 @@ npx --yes skills@1.7.6 remove linmas-secure-code-reviewer --agent claude-code --
 
 Argumen repository mengikuti ref remote default; pin versi hanya berlaku pada CLI. Jalur ini memasang file skill saja dan tidak mengatur MCP Linmas. Gunakan jalur marketplace Codex di atas untuk plugin dan MCP tools.
 
-Live execution melalui provider Claude adalah surface opt-in yang terpisah. Jalur itu membutuhkan `ANTHROPIC_API_KEY`, model eksplisit melalui `LINMAS_EVAL_MODEL` atau CLI, serta konfirmasi sebelum input yang disebutkan keluar dari komputer. Instalasi skill tidak mentransmisikan data review. Pada paket 0.9.3 yang dipublikasikan, provider Claude melaporkan `authMode` sebagai `api-key`, nilai yang ditolak validator capsule, sehingga review Claude yang membuat capsule (`--capsule` di CLI atau `linmas_review_execute` di MCP) gagal validasi capsule setelah provider merespons. Source checkout ini melaporkan `apiKey`, yang diterima validator.
+Live execution melalui provider Claude adalah surface opt-in yang terpisah. Jalur itu membutuhkan `ANTHROPIC_API_KEY`, model eksplisit melalui `LINMAS_EVAL_MODEL` atau CLI, serta konfirmasi sebelum input yang disebutkan keluar dari komputer. Instalasi skill tidak mentransmisikan data review. Pada 0.9.3, provider Claude melaporkan `authMode` sebagai `api-key` sehingga validasi capsule gagal setelah provider merespons. Sejak 0.9.4, provider melaporkan `apiKey`. Validator menerima nilai ini untuk `--capsule` di CLI dan `linmas_review_execute` di MCP.
 
 ## Menggunakan Linmas dengan Gemini atau AI coding agent lain
 
@@ -371,7 +372,7 @@ Tentukan specialist Linmas yang harus mereview lebih dulu. Jelaskan alasannya, s
 Jangan mengubah file, menjalankan test, atau memanggil provider live.
 ```
 
-**Hasil yang diharapkan:** satu skill terbaik, alasan pemilihan, satu alternatif yang relevan, dan konteks berikutnya yang perlu dikumpulkan. Dari source checkout ini, router menyebut paling banyak satu skill utama dan satu alternatif. Jika domain, target, dan tujuan sama sekali tidak diketahui, router tidak memberi rekomendasi dan hanya mengajukan pertanyaan klarifikasi.
+**Hasil yang diharapkan:** rekomendasi paling banyak satu skill utama dan satu alternatif, beserta alasan dan konteks yang perlu dikumpulkan. Jika domain, target, dan tujuan sama sekali tidak diketahui, router hanya mengajukan pertanyaan klarifikasi.
 
 ### 2. Secure Code Reviewer
 
@@ -544,7 +545,7 @@ codex plugin list
 Entry yang diharapkan:
 
 ```text
-linmas@linmas  installed, enabled  0.8.0
+linmas@linmas  installed, enabled  0.9.4
 ```
 
 Jika instalasi baru belum ter-discovery pada task berjalan, restart Codex desktop/app-server dan buat task baru. Lalu minta Codex menampilkan skill atau MCP tool Linmas.
@@ -562,9 +563,9 @@ codex plugin add linmas@linmas
 ```
 
 Jika `linmas` sudah terdaftar, gunakan `codex plugin marketplace upgrade linmas`
-alih-alih menambahkannya untuk kedua kali. Jika source dipin ke `v0.7.0`, ikuti
-[migrasi pinned](releases/0.8.0.md#upgrade-070--080) agar marketplace lama
-dihapus sebelum ditambahkan ulang dengan `--ref v0.8.0`.
+alih-alih menambahkannya untuk kedua kali. Jika marketplace memakai ref tetap,
+hapus sumber lama sebelum menambahkannya kembali dengan `--ref v0.9.4` sesuai
+[langkah instalasi plugin Codex](#instalasi-sebagai-plugin-codex).
 
 Jika pencarian dilakukan dari Plugins Directory Codex, Linmas mungkin belum terlihat karena marketplace GitHub publik dan katalog global resmi merupakan dua jalur distribusi yang berbeda.
 
