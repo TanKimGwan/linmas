@@ -442,7 +442,8 @@ test('pr target guard keeps validate-target and accepts main as the PR base', ()
   const text = read('.github/workflows/pr-target-guard.yml');
   const guard = jobSection(text, 'validate-target');
   assert.match(text, /pull_request:/);
-  assert.match(text, /types:\s*\[[^\]\n]*\bedited\b[^\]\n]*\]/);
+  const types = text.match(/pull_request:\s*types:\s*\[([^\]\n]+)\]/)?.[1];
+  assert.deepEqual(types?.split(',').map((type) => type.trim()).sort(), ['edited', 'opened', 'reopened', 'synchronize']);
   assert.match(guard, /BASE_REF:\s*\$\{\{ github\.base_ref \}\}/);
   assert.match(guard, /if \[ "\$BASE_REF" != "main" \]; then\n[^\n]*\n\s*exit 1\n\s*fi\s*$/);
   assert.doesNotMatch(guard, /HEAD_REF|github\.head_ref/);

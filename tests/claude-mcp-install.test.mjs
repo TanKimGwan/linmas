@@ -11,12 +11,11 @@ import { digestDirectory } from '../src/core/scoped-skills.mjs';
 
 const SKILL = 'linmas-secure-code-reviewer';
 const POSIX = { skip: process.platform === 'win32' };
-const ABSENT = { status: 1, stdout: '', stderr: 'No MCP server named "linmas". Run `claude mcp add` to add one.\n' };
 
-function fixture(t, scope = 'project', { customConfig = false, homeProject = false, runner, useSpawn = false } = {}) {
+function fixture(t, scope = 'project', { customConfig = false, homeProject = false, homeWithSpaces = false, runner, useSpawn = false } = {}) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'linmas-claude-mcp-'));
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
-  const homedir = path.join(base, 'home');
+  const homedir = path.join(base, homeWithSpaces ? 'home with spaces' : 'home');
   const cwd = homeProject ? homedir : path.join(base, "project's directory");
   const env = customConfig ? { CLAUDE_CONFIG_DIR: path.join(base, 'config') } : {};
   env.PATH = path.join(base, 'bin');
@@ -44,24 +43,20 @@ function fixture(t, scope = 'project', { customConfig = false, homeProject = fal
       assert.equal(options.cwd, root);
       assert.equal(options.env.HOME, homedir);
       const action = args[0] === '--version' ? '--version' : args[1];
+      calls.push(action);
       const json = args[5];
-      if (action !== 'get' || !runner) assert.equal(options.env.CLAUDE_CONFIG_DIR, env.CLAUDE_CONFIG_DIR);
+      assert.equal(options.env.CLAUDE_CONFIG_DIR, env.CLAUDE_CONFIG_DIR);
+      assert.equal(options.stdio, 'ignore');
       if (action === '--version') {
         assert.deepEqual(args, ['--version']);
-        assert.equal(options.stdio, 'ignore');
-      } else if (action === 'get') {
-        assert.deepEqual(args, ['mcp', 'get', 'linmas']);
-        assert.deepEqual(options.stdio, ['ignore', 'pipe', 'pipe']);
       } else {
+        assert.ok(action === 'add-json' || action === 'remove', `Unexpected Claude CLI call: ${args.join(' ')}`);
         assert.deepEqual(args.slice(0, 5), ['mcp', action, '--scope', cliScope, 'linmas']);
-        assert.equal(options.stdio, 'ignore');
       }
-      calls.push(action);
       if (json) payloads.push(json);
       const { mcpServers } = readConfig();
       const name = 'linmas';
       if (runner) return runner(action, json, options);
-      if (action === 'get') return Object.hasOwn(mcpServers, name) ? { status: 0, stdout: 'linmas:', stderr: '' } : ABSENT;
       if (action === 'add-json') {
         assert.equal(Object.hasOwn(mcpServers, name), false);
         mcpServers[name] = JSON.parse(json);
@@ -101,7 +96,7 @@ function fixture(t, scope = 'project', { customConfig = false, homeProject = fal
 
 for (const scope of ['global', 'project']) {
   test(`registers and uninstalls a managed Claude MCP runtime in ${scope} scope`, POSIX, async (t) => {
-    const data = fixture(t, scope, { customConfig: scope === 'global' });
+    const data = fixture(t, scope, { customConfig: scope === 'global', homeWithSpaces: scope === 'global' });
     const { code, stdout, stderr } = await data.install('--yes');
     assert.equal(code, 0, stderr);
     const { claudeMcp } = data.manifest();
@@ -354,6 +349,7 @@ test('a project record proven stale is dropped even when claude is missing', POS
   const install = await data.install('--yes');
   assert.equal(install.code, 0, install.stderr);
   assert.match(install.stderr, /claude binary.*was not found/);
+  assert.doesNotMatch(install.stderr, /To recover MCP/);
   assert.equal(data.manifest().claudeMcp, undefined);
   assert.deepEqual(data.calls, ['add-json']);
 });
@@ -914,129 +910,126 @@ test('rechecks the configuration entry after runtime and executable checks', POS
   assert.equal(fs.existsSync(data.serverPath), true);
 });
 
-test('an unverified successful add keeps the record and runtime on later uninstall', POSIX, async (t) => {
-  let alternatePath;
-  const data = fixture(t, 'global', { runner(action, json) {
-    if (action === 'get') return fs.existsSync(alternatePath) ? { status: 0, stdout: 'linmas:', stderr: '' } : ABSENT;
-    assert.equal(action, 'add-json');
-    if (fs.existsSync(alternatePath)) return { status: 1 };
-    fs.writeFileSync(alternatePath, JSON.stringify({ mcpServers: { linmas: JSON.parse(json) } }));
-    return { status: 0 };
-  } });
-  alternatePath = path.join(data.base, 'alternate-config.json');
+test('first-time global setup with alternate configs skips runtime and Claude CLI even when the binary is missing', POSIX, async (t) => {
+  const data = fixture(t, 'global');
+  const candidates = ['.config.json', '.claude-other.json'].map((name) => path.join(data.homedir, name));
+  for (const file of candidates) fs.writeFileSync(file, '{}');
+  const mkdtemp = t.mock.method(fs, 'mkdtempSync');
+  for (const binaryMissing of [false, true]) {
+    if (binaryMissing) fs.unlinkSync(data.binaryPath);
+    const install = await data.install('--yes');
+    assert.equal(install.code, 1, install.stderr);
+    assert.match(install.stderr, /No MCP runtime or record was created/);
+    assert.match(install.stderr, /Remove or consolidate the unused Claude config files, or use --scope project or --no-mcp/);
+    for (const file of candidates) assert.ok(install.stderr.includes(file));
+    assert.ok(fs.readdirSync(path.dirname(data.runtime)).every((name) => name !== 'linmas-mcp' && !name.startsWith('.linmas-mcp-')));
+    assert.equal(fs.existsSync(data.configPath), false);
+    assert.equal(data.manifest().claudeMcp, undefined);
+    assert.equal(data.manifest().skills.length, 1);
+  }
+  const doctor = await data.doctor();
+  assert.equal(doctor.code, 0, doctor.stderr);
+  assert.match(doctor.stdout, /claude MCP: unverified/);
+  assert.equal(mkdtemp.mock.calls.some(({ arguments: [prefix] }) => path.basename(prefix) === '.linmas-mcp-'), false);
+  assert.deepEqual(data.calls, []);
+});
+
+for (const missingEntry of [false, true]) {
+  test(`alternate user config makes install and doctor unverified with ${missingEntry ? 'no primary entry and no CLI' : 'an owned primary entry'}`, POSIX, async (t) => {
+    const data = fixture(t, 'global');
+    assert.equal((await data.install('--yes')).code, 0);
+    const record = data.manifest().claudeMcp;
+    const alternate = path.join(data.homedir, '.config.json');
+    fs.writeFileSync(alternate, '{}');
+    if (missingEntry) {
+      data.writeConfig({});
+      fs.unlinkSync(data.binaryPath);
+    }
+
+    const install = await data.install('--yes');
+    const doctor = await data.doctor();
+    assert.equal(install.code, 1, install.stderr);
+    assert.match(install.stderr, /existing MCP record and any runtime were retained/);
+    assert.equal(doctor.code, 0, doctor.stderr);
+    assert.match(doctor.stdout, /claude MCP: unverified .*runtime present/);
+    for (const output of [install.stderr, doctor.stdout]) {
+      assert.ok(output.includes(alternate));
+      assert.match(output, /Remove or consolidate the unused Claude config files, or use --scope project or --no-mcp/);
+    }
+    assert.deepEqual(data.manifest().claudeMcp, record);
+    assert.equal(fs.existsSync(data.serverPath), true);
+    assert.deepEqual(data.calls, ['add-json']);
+  });
+}
+
+for (const file of ['.config.json', '.claude-relocated.json']) {
+  test(`global uninstall preserves the runtime until ${file} is moved out of the config directory`, POSIX, async (t) => {
+    const data = fixture(t, 'global');
+    assert.equal((await data.install('--yes')).code, 0);
+    const record = data.manifest().claudeMcp;
+    const alternate = path.join(path.dirname(data.configPath), file);
+    fs.renameSync(data.configPath, alternate);
+    const first = await data.uninstall('--yes');
+    assert.equal(first.code, 1);
+    assert.ok(first.stderr.includes(alternate));
+    assert.match(first.stderr, /The runtime and record were retained/);
+    assert.match(first.stderr, /Remove a linmas entry only if it belongs to this installation/);
+    assert.match(first.stderr, /Retry the same Linmas uninstall/);
+    assert.deepEqual(data.manifest().claudeMcp, record);
+    assert.equal(fs.existsSync(data.serverPath), true);
+    assert.deepEqual(data.calls, ['add-json']);
+
+    data.writeConfig({});
+    fs.renameSync(alternate, path.join(data.base, 'config-backup.json'));
+    fs.unlinkSync(data.binaryPath);
+    const retry = await data.uninstall('--yes');
+    assert.equal(retry.code, 0, retry.stderr);
+    assert.equal(fs.existsSync(data.runtime), false);
+    assert.equal(data.manifest().claudeMcp, undefined);
+    assert.deepEqual(data.calls, ['add-json']);
+  });
+}
+
+test('a successful add without a visible entry retains pending state until file-based cleanup', POSIX, async (t) => {
+  const data = fixture(t, 'global', { runner: () => ({ status: 0 }) });
+  data.writeConfig({});
   const install = await data.install('--yes');
   assert.equal(install.code, 1);
   assert.match(install.stderr, /could not verify registration/);
   assert.equal(data.manifest().claudeMcp.verificationPending, true);
-  assert.match((await data.install('--yes')).stderr, /could not verify registration/);
-  const executable = fs.readFileSync(data.binaryPath);
-  fs.unlinkSync(data.binaryPath);
-  assert.equal((await data.install('--yes')).code, 0);
-  assert.equal(data.manifest().claudeMcp.verificationPending, true);
-  fs.writeFileSync(data.binaryPath, executable, { mode: 0o700 });
-  assert.match((await data.doctor()).stdout, /could not verify configuration, runtime present/);
-  const uninstall = await data.uninstall('--yes');
-  assert.equal(uninstall.code, 1);
-  assert.match(uninstall.stderr, /runtime and record were retained/);
-  assert.equal(data.manifest().claudeMcp.registered, false);
   assert.equal(fs.existsSync(data.serverPath), true);
-  assert.deepEqual(data.calls, ['add-json', 'add-json', 'get']);
-  fs.unlinkSync(alternatePath);
-  assert.equal((await data.uninstall('--yes')).code, 0);
-  assert.deepEqual(data.calls, ['add-json', 'add-json', 'get', 'get']);
-  assert.equal(fs.existsSync(data.serverPath), false);
+  fs.unlinkSync(data.binaryPath);
+  const uninstall = await data.uninstall('--yes');
+  assert.equal(uninstall.code, 0, uninstall.stderr);
   assert.equal(data.manifest().claudeMcp, undefined);
+  assert.equal(fs.existsSync(data.runtime), false);
+  assert.deepEqual(data.calls, ['add-json']);
 });
 
-for (const file of ['.config.json', '.claude-relocated.json']) {
-  test(`preserves a legacy record while ${file} still provides the effective entry`, POSIX, async (t) => {
-    let data;
-    const alternate = () => path.join(path.dirname(data.configPath), file);
-    data = fixture(t, 'global', { runner(action, json) {
-      if (action === 'get') return ABSENT;
-      data.writeConfig({ linmas: JSON.parse(json) });
-      return { status: 0 };
+for (const alternateAppears of [false, true]) {
+  test(`global uninstall rechecks files after remove exits nonzero ${alternateAppears ? 'with a new alternate' : 'without an alternate'}`, POSIX, async (t) => {
+    const data = fixture(t, 'global', { runner(action, json) {
+      if (action === 'add-json') {
+        data.writeConfig({ linmas: JSON.parse(json) });
+        return { status: 0 };
+      }
+      assert.equal(action, 'remove');
+      data.writeConfig({});
+      if (alternateAppears) fs.writeFileSync(path.join(data.homedir, '.config.json'), '{}');
+      return { status: 1 };
     } });
-    await data.install('--yes');
-    fs.renameSync(data.configPath, alternate());
-    const manifest = data.manifest();
-    manifest.claudeMcp.registered = false;
-    fs.writeFileSync(data.manifestPath, JSON.stringify(manifest));
-    const first = await data.uninstall('--yes');
-    assert.equal(first.code, 1);
-    assert.ok(first.stderr.includes(alternate()));
-    assert.match(first.stderr, /still has a linmas entry/);
-    assert.deepEqual(data.manifest().claudeMcp, manifest.claudeMcp);
-    assert.equal(fs.existsSync(data.serverPath), true);
-    assert.deepEqual(data.calls, ['add-json']);
-    fs.unlinkSync(alternate());
-    assert.equal((await data.uninstall('--yes')).code, 0);
-    assert.equal(fs.existsSync(data.runtime), false);
-    assert.equal(data.manifest().claudeMcp, undefined);
+    assert.equal((await data.install('--yes')).code, 0);
+    const record = data.manifest().claudeMcp;
+    const uninstall = await data.uninstall('--yes');
+    assert.equal(uninstall.code, alternateAppears ? 1 : 0, uninstall.stderr);
+    if (alternateAppears) assert.match(uninstall.stderr, /The runtime and record were retained/);
+    assert.deepEqual(data.manifest().claudeMcp, alternateAppears ? record : undefined);
+    assert.equal(fs.existsSync(data.serverPath), alternateAppears);
+    assert.deepEqual(data.calls, ['add-json', 'remove']);
   });
 }
 
-test('checks effective configuration if alternate user config remains after an owned removal', POSIX, async (t) => {
-  let data;
-  data = fixture(t, 'global', { runner(action, json) {
-    if (action === 'add-json') data.writeConfig({ linmas: JSON.parse(json) });
-    if (action === 'remove') data.writeConfig({});
-    if (action === 'get') return { status: 0, stdout: 'linmas:', stderr: '' };
-    return { status: 0 };
-  } });
-  await data.install('--yes');
-  fs.writeFileSync(path.join(data.homedir, '.config.json'), '{}');
-  const result = await data.uninstall('--yes');
-  assert.equal(result.code, 1);
-  assert.equal(fs.existsSync(data.serverPath), true);
-  assert.ok(data.manifest().claudeMcp);
-  assert.deepEqual(data.calls, ['add-json', 'remove', 'get']);
-});
-
-test('install and doctor require effective user registration when a candidate config has no linmas entry', POSIX, async (t) => {
-  let activeResult = ABSENT;
-  const data = fixture(t, 'global', { runner(action, json) {
-    if (action === 'get') return activeResult;
-    assert.equal(action, 'add-json');
-    data.writeConfig({ linmas: JSON.parse(json) });
-    return { status: 0 };
-  } });
-  fs.writeFileSync(path.join(data.homedir, '.config.json'), '{}');
-  const diagnose = /could not verify which configuration Claude Code uses/;
-  const first = await data.install('--yes');
-  assert.equal(first.code, 1);
-  assert.match(first.stderr, diagnose);
-  assert.equal(data.manifest().claudeMcp.registered, false);
-  assert.equal(data.manifest().claudeMcp.verificationPending, true);
-
-  const userScope = 'User config (available in all your projects)';
-  const effective = (scope, serverPath) => ({
-    status: 0,
-    stdout: `linmas:\n  Scope: ${scope}\n  Status: ✓ Connected\n  Type: stdio\n  Command: node\n  Args: ${serverPath} --stdio\n`
-  });
-  activeResult = effective(userScope, data.serverPath);
-  assert.match((await data.install('--yes')).stdout, /MCP is already registered/);
-  assert.match((await data.doctor()).stdout, /claude MCP: present, runtime present/);
-  const record = data.manifest().claudeMcp;
-  assert.equal(record.registered, true);
-
-  for (const result of [ABSENT, effective(userScope, `${data.serverPath}.backup`), effective('Local config', data.serverPath)]) {
-    activeResult = result;
-    const install = await data.install('--yes');
-    const doctor = await data.doctor();
-    assert.equal(install.code, 1);
-    assert.match(install.stderr, diagnose);
-    assert.doesNotMatch(install.stdout, /MCP is already registered/);
-    assert.equal(doctor.code, 0, doctor.stderr);
-    assert.match(doctor.stdout, /claude MCP: unverified .*runtime present/);
-    assert.match(doctor.stdout, diagnose);
-  }
-  assert.deepEqual(data.manifest().claudeMcp, record);
-  assert.equal(fs.existsSync(data.serverPath), true);
-  assert.deepEqual(data.calls, ['add-json', ...Array(9).fill('get')]);
-});
-
-test('conflicting user configs block install, doctor confirmation and removal', POSIX, async (t) => {
+test('a foreign entry in an alternate user config blocks install and uninstall', POSIX, async (t) => {
   const data = fixture(t, 'global', { customConfig: true });
   assert.equal((await data.install('--yes')).code, 0);
   const record = data.manifest().claudeMcp;
@@ -1066,13 +1059,10 @@ test('conflicting user configs block install, doctor confirmation and removal', 
 
 for (const missingFile of [false, true]) {
   test(`project uninstall accepts ${missingFile ? 'a missing .mcp.json' : 'an empty mcpServers'} with a user namesake`, POSIX, async (t) => {
-    let data;
-    data = fixture(t, 'project', { runner(action, json) {
-      if (action === 'get') return { status: 0, stdout: 'linmas: (user scope)', stderr: '' };
-      assert.equal(action, 'add-json');
-      data.writeConfig({ linmas: JSON.parse(json) });
-      return { status: 0 };
-    } });
+    const data = fixture(t);
+    const userConfig = path.join(data.homedir, '.claude.json');
+    const foreign = JSON.stringify({ mcpServers: { linmas: { command: 'other' } } });
+    fs.writeFileSync(userConfig, foreign);
     assert.equal((await data.install('--yes')).code, 0);
     if (missingFile) fs.unlinkSync(data.configPath);
     else data.writeConfig({});
@@ -1081,74 +1071,9 @@ for (const missingFile of [false, true]) {
     assert.deepEqual(data.calls, ['add-json']);
     assert.equal(data.manifest().claudeMcp, undefined);
     assert.equal(fs.existsSync(data.runtime), false);
+    assert.equal(fs.readFileSync(userConfig, 'utf8'), foreign);
   });
 }
-
-test('requires an explicit absence result from a spawned CLI before removing a legacy runtime', POSIX, async (t) => {
-  const data = fixture(t, 'global', { useSpawn: true });
-  fs.writeFileSync(data.binaryPath, '#!/bin/sh\nexit 2\n', { mode: 0o700 });
-  const install = await data.install('--yes');
-  assert.equal(install.code, 1);
-  assert.match(install.stderr, /MCP was not registered. The runtime and record were retained/);
-  assert.equal(data.manifest().claudeMcp.registered, false);
-  fs.writeFileSync(data.binaryPath, '#!/bin/sh\nexit 1\n', { mode: 0o700 });
-  const first = await data.uninstall('--yes');
-  assert.equal(first.code, 1);
-  assert.equal(fs.existsSync(data.serverPath), true);
-  const expected = ABSENT.stderr.trimEnd();
-  fs.writeFileSync(path.join(data.root, 'probe-cwd'), '');
-  fs.writeFileSync(data.binaryPath, `#!/bin/sh\n[ "$*" = 'mcp get linmas' ] || exit 98\n[ -f probe-cwd ] || exit 97\nprintf '%s\\n' '${expected}' >&2\nexit 1\n`);
-  const retry = await data.uninstall('--yes');
-  assert.equal(retry.code, 0, retry.stderr);
-  assert.equal(data.manifest().claudeMcp, undefined);
-});
-
-test('user absence rejects a listed linmas or nonempty stdout and accepts the approval notice', POSIX, async (t) => {
-  let result = { ...ABSENT, stderr: 'No MCP server named "linmas". Configured servers: other, linmas\n' };
-  const data = fixture(t, 'global', { runner(action) {
-    if (action === 'get') return result;
-    assert.equal(action, 'add-json');
-    return { status: 0 };
-  } });
-  assert.equal((await data.install('--yes')).code, 1);
-  const record = data.manifest().claudeMcp;
-  assert.equal((await data.uninstall('--yes')).code, 1);
-  assert.deepEqual(data.manifest().claudeMcp, record);
-  assert.equal(fs.existsSync(data.serverPath), true);
-  result = { ...ABSENT, stdout: '\n' };
-  assert.equal((await data.uninstall('--yes')).code, 1);
-  assert.deepEqual(data.manifest().claudeMcp, record);
-  result = { ...ABSENT, stderr: 'No MCP server named "linmas". Did you mean "linma"? Run `claude mcp list` to see all.\n'
-    + '(.mcp.json servers are awaiting approval — run `claude` in this directory to review them.)\n' };
-  const retry = await data.uninstall('--yes');
-  assert.equal(retry.code, 0, retry.stderr);
-  assert.deepEqual(data.calls, ['add-json', 'get', 'get', 'get']);
-  assert.equal(data.manifest().claudeMcp, undefined);
-});
-
-test('user absence rejects a suggestion of linmas itself and an unrecognised notice line', POSIX, async (t) => {
-  const rejected = [
-    'No MCP server named "linmas". Did you mean "linmas"? Run `claude mcp list` to see all.\n',
-    'No MCP server named "linmas". Run `claude mcp add` to add one.\nlinmas is configured in another scope.\n'
-  ];
-  let result;
-  const data = fixture(t, 'global', { runner(action) {
-    if (action === 'get') return result;
-    assert.equal(action, 'add-json');
-    return { status: 0 };
-  } });
-  assert.equal((await data.install('--yes')).code, 1);
-  const record = data.manifest().claudeMcp;
-  for (const stderr of rejected) {
-    result = { ...ABSENT, stderr };
-    assert.equal((await data.uninstall('--yes')).code, 1, stderr);
-    assert.deepEqual(data.manifest().claudeMcp, record);
-    assert.equal(fs.existsSync(data.serverPath), true);
-  }
-  result = ABSENT;
-  assert.equal((await data.uninstall('--yes')).code, 0);
-  assert.deepEqual(data.calls, ['add-json', 'get', 'get', 'get']);
-});
 
 test('a linmas entry written to another user config during add-json blocks registration', POSIX, async (t) => {
   let data;
@@ -1162,10 +1087,11 @@ test('a linmas entry written to another user config during add-json blocks regis
   const install = await data.install('--yes');
   assert.equal(install.code, 1);
   assert.ok(install.stderr.includes(alternate()));
-  assert.match(install.stderr, /still has a linmas entry. The runtime and record were retained/);
+  assert.match(install.stderr, /The runtime and record were retained/);
   assert.doesNotMatch(install.stdout, /MCP registered/);
   assert.equal(data.manifest().claudeMcp.registered, false);
   assert.equal(fs.existsSync(data.serverPath), true);
+  assert.deepEqual(data.calls, ['add-json']);
 });
 
 test('a conflicting user config on a first install reports that nothing was created', POSIX, async (t) => {
@@ -1182,25 +1108,6 @@ test('a conflicting user config on a first install reports that nothing was crea
   assert.deepEqual(data.calls, []);
 });
 
-test('retries legacy global cleanup with the printed scoped command', POSIX, async (t) => {
-  let data;
-  let present = true;
-  data = fixture(t, 'global', { runner(action) {
-    if (action === 'get') return present ? { status: 0, stdout: 'linmas:', stderr: '' } : ABSENT;
-    assert.equal(action, 'add-json');
-    return { status: 0 };
-  } });
-  fs.mkdirSync(path.join(data.homedir, '.claude', 'skills'), { recursive: true });
-  assert.equal((await data.cli(['install', SKILL], ['yes', 'yes'])).code, 1);
-  const failed = await data.cli(['uninstall', SKILL], ['yes']);
-  assert.equal(failed.code, 1);
-  assert.match(failed.stderr, /linmas uninstall --skill .* --agent claude --scope global --yes/);
-  present = false;
-  const retry = await data.cli(['uninstall', '--skill', SKILL, '--agent', 'claude', '--scope', 'global', '--yes']);
-  assert.equal(retry.code, 0, retry.stderr);
-  assert.equal(data.manifest().claudeMcp, undefined);
-});
-
 test('legacy cleanup prints a scoped retry when an alternate config still has linmas', POSIX, async (t) => {
   const data = fixture(t, 'global');
   fs.mkdirSync(path.join(data.homedir, '.claude', 'skills'), { recursive: true });
@@ -1209,7 +1116,8 @@ test('legacy cleanup prints a scoped retry when an alternate config still has li
   fs.renameSync(data.configPath, alternate);
   const failed = await data.cli(['uninstall', SKILL], ['yes']);
   assert.equal(failed.code, 1);
-  assert.match(failed.stderr, /still has a linmas entry/);
+  assert.ok(failed.stderr.includes(alternate));
+  assert.match(failed.stderr, /The runtime and record were retained/);
   assert.match(failed.stderr, /linmas uninstall --skill .* --agent claude --scope global --yes/);
   assert.deepEqual(data.calls, ['add-json']);
   assert.equal(fs.existsSync(data.serverPath), true);
@@ -1263,13 +1171,7 @@ test('rechecks storage identity after moving it aside for rmdir', POSIX, async (
 });
 
 test('a moved project recovers after backing up MCP paths and removing its old entry', POSIX, async (t) => {
-  let data;
-  data = fixture(t, 'project', { runner(action, json) {
-    if (action === 'get') return { status: 0, stdout: 'linmas: (user scope)', stderr: '' };
-    assert.equal(action, 'add-json');
-    data.writeConfig({ linmas: JSON.parse(json) });
-    return { status: 0 };
-  } });
+  const data = fixture(t);
   await data.install('--yes');
   const manifest = data.manifest();
   const original = path.join(data.base, 'original-checkout');
@@ -1300,17 +1202,7 @@ test('a moved project recovers after backing up MCP paths and removing its old e
 });
 
 test('a changed global config must stop referring to the shared runtime before reinstall', POSIX, async (t) => {
-  let data;
-  const checkedConfigDirs = [];
-  data = fixture(t, 'global', { runner(action, json, options) {
-    if (action === 'get') {
-      checkedConfigDirs.push(options.env.CLAUDE_CONFIG_DIR);
-      return ABSENT;
-    }
-    assert.equal(action, 'add-json');
-    data.writeConfig({ linmas: JSON.parse(json) });
-    return { status: 0 };
-  } });
+  const data = fixture(t, 'global');
   await data.install('--yes');
   const manifest = data.manifest();
   const original = path.join(data.base, 'original-config');
@@ -1326,9 +1218,14 @@ test('a changed global config must stop referring to the shared runtime before r
   assert.ok(failed.stderr.includes(`CLAUDE_CONFIG_DIR='${original}'`));
   assert.deepEqual(data.manifest().claudeMcp, manifest.claudeMcp);
   fs.writeFileSync(manifest.claudeMcp.configPath, '{}');
+  const alternate = path.join(original, '.config.json');
+  fs.writeFileSync(alternate, '{}');
+  assert.equal((await data.install('--yes')).code, 1);
+  assert.deepEqual(data.manifest().claudeMcp, manifest.claudeMcp);
+  fs.unlinkSync(alternate);
   const recovered = await data.install('--yes');
   assert.equal(recovered.code, 0, recovered.stderr);
-  assert.deepEqual(checkedConfigDirs, [undefined, undefined, original]);
+  assert.deepEqual(data.calls, ['add-json', 'add-json']);
   assert.deepEqual(data.manifest().skills, manifest.skills);
   assert.equal(data.manifest().claudeMcp.configPath, data.configPath);
 });
