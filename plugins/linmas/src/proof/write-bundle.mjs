@@ -7,7 +7,14 @@ import { sha256 } from './load-evidence.mjs';
 import { ProofError } from './errors.mjs';
 import { derivePublicKey, signManifest } from './ssh-signature.mjs';
 
-export async function writeProofBundle(destination, source, receipt, { fsApi = fs, now = new Date(), randomId = randomUUID, signingKey = null, signal, platform = process.platform } = {}) {
+export function unsignedProofBundleSize(source, receipt, now) {
+  const files = bundleFiles(source, receipt);
+  // All SHA-256 digests occupy the same number of bytes in the serialized manifest.
+  const artifacts = files.map((file) => artifactEntry(file, '0'.repeat(64)));
+  return artifacts.reduce((total, artifact) => total + artifact.bytes, jsonBytes(buildManifest(source, artifacts, now)).length);
+}
+
+export async function writeProofBundle(destination, source, receipt, { fsApi = fs, now = new Date(), randomId = randomUUID, signingKey = null, signal, platform = process.platform, validateStage } = {}) {
   throwIfAborted(signal);
   const validatedReceipt = validateDecisionReceipt(receipt);
   throwIfAborted(signal);
@@ -15,25 +22,43 @@ export async function writeProofBundle(destination, source, receipt, { fsApi = f
   if (validatedReceipt.subject.kind !== source.kind || validatedReceipt.subject.sha256 !== source.sourceSha256) throw inputError('receipt does not bind to proof source');
   try { assertReceiptFindingsMatchSource(source.findings, validatedReceipt.findings); }
   catch (cause) { throw inputError(`receipt finding binding is invalid: ${cause.message}`, cause); }
-  const requested = path.resolve(destination);
-  const requestedParent = path.dirname(requested);
-  const parentStat = await safeLstat(requestedParent, fsApi);
-  if (parentStat.isSymbolicLink()) throw inputError('proof bundle parent cannot contain a symlink');
-  if (!parentStat.isDirectory()) throw inputError('proof bundle parent must be a directory');
-  // Canonicalize inherited prefixes (e.g. macOS /var -> /private/var) so benign
-  // system symlinks are accepted, then re-check and write through the canonical
-  // path so the bundle lands exactly where it was inspected.
-  const parent = await canonicalParent(requestedParent, fsApi);
-  await assertNoSymlinkPath(parent, fsApi);
-  const resolved = path.join(parent, path.basename(requested));
-  try { await fsApi.lstat(resolved); throw inputError('proof bundle destination already exists'); } catch (error) { if (error instanceof ProofError) throw error; if (error?.code !== 'ENOENT') throw inputError('proof bundle destination could not be inspected', error); }
-
-  const lockPath = path.join(parent, `.${path.basename(resolved)}.lock`);
-  const stage = path.join(parent, `.${path.basename(resolved)}.${randomId()}.staging`);
+  let resolved;
+  let lockPath;
+  let stage;
   let lock;
+  let lockIdentity;
+  let stageCreated = false;
+  let stageIdentity;
+  let stageHandle;
   let claim = null;
   let committed = false;
+  let failure;
+  async function releaseLock() {
+    try {
+      const owned = lockIdentity ?? identity(await lock.stat({ bigint: true }));
+      await removeOwned(lockPath, owned, fsApi, 'lock', (target) => fsApi.unlink(target), lock);
+    } finally {
+      try { await lock.close(); }
+      finally { lock = null; }
+    }
+  }
+
   try {
+    const requested = path.resolve(destination);
+    const requestedParent = path.dirname(requested);
+    const parentStat = await safeLstat(requestedParent, fsApi, { bigint: true });
+    if (parentStat.isSymbolicLink()) throw inputError('proof bundle parent cannot contain a symlink');
+    if (!parentStat.isDirectory()) throw inputError('proof bundle parent must be a directory');
+    if (parentStat.ino === 0n) throw writeError('proof bundle parent does not report a usable inode');
+    // Canonicalize inherited prefixes (e.g. macOS /var -> /private/var). Path-based
+    // writes require a stable workspace and destination parent throughout the call.
+    const parent = await canonicalParent(requestedParent, fsApi);
+    await assertNoSymlinkPath(parent, fsApi);
+    resolved = path.join(parent, path.basename(requested));
+    try { await fsApi.lstat(resolved); throw inputError('proof bundle destination already exists'); } catch (error) { if (error instanceof ProofError) throw error; if (error?.code !== 'ENOENT') throw inputError('proof bundle destination could not be inspected', error); }
+    lockPath = path.join(parent, `.${path.basename(resolved)}.lock`);
+    stage = path.join(parent, `.${path.basename(resolved)}.${randomId()}.staging`);
+
     throwIfAborted(signal);
     try { lock = await fsApi.open(lockPath, 'wx', 0o600); }
     catch (cause) {
@@ -41,41 +66,27 @@ export async function writeProofBundle(destination, source, receipt, { fsApi = f
       // Name only the lock file, never the absolute path from the cause.
       throw new ProofError(`proof bundle could not be written: a lock file (${path.basename(lockPath)}) already exists next to the destination; if no other proof create is running, the lock is stale and can be removed`, 'write', 2);
     }
+    const lockStat = await lock.stat({ bigint: true });
+    if (lockStat.ino === 0n) throw writeError('proof bundle lock identity could not be established');
+    lockIdentity = identity(lockStat);
     throwIfAborted(signal);
     await fsApi.mkdir(stage, { mode: 0o700 });
+    stageCreated = true;
+    const stageStat = await fsApi.lstat(stage, { bigint: true });
+    if (!stageStat.isDirectory() || stageStat.ino === 0n) throw writeError('proof bundle staging directory identity could not be established');
+    stageIdentity = identity(stageStat);
+    stageHandle = await pinDirectory(stage, stageStat, fsApi);
     throwIfAborted(signal);
     const artifactEntries = [];
-    for (const file of source.evidenceFiles) {
-      throwIfAborted(signal);
-      const entry = await writeArtifact(stage, file.relativePath, file.bytes, fsApi, signal);
-      artifactEntries.push({ ...entry, role: 'source-evidence' });
-    }
-    throwIfAborted(signal);
-    const receiptEntry = await writeArtifact(stage, 'decision-receipt.json', Buffer.from(`${JSON.stringify(validatedReceipt, null, 2)}\n`), fsApi, signal);
-    artifactEntries.push({ ...receiptEntry, role: 'human-decision-receipt' });
-    const reports = renderProofReports({ source, receipt: validatedReceipt });
-    const markdownEntry = await writeArtifact(stage, 'report.md', Buffer.from(reports.markdown), fsApi, signal);
-    const htmlEntry = await writeArtifact(stage, 'report.html', Buffer.from(reports.html), fsApi, signal);
-    artifactEntries.push({ ...markdownEntry, role: 'report-markdown' }, { ...htmlEntry, role: 'report-html' });
+    for (const file of bundleFiles(source, validatedReceipt)) artifactEntries.push(await writeArtifact(stage, file, fsApi, signal));
     if (signingKey && !validatedReceipt.reviewer.principal) throw inputError('SSH signing requires a signer principal');
     if (signingKey) {
       const publicKey = await derivePublicKey(path.resolve(signingKey), { fsApi });
       throwIfAborted(signal);
-      const publicEntry = await writeArtifact(stage, 'signature/signer.pub', publicKey, fsApi, signal);
-      artifactEntries.push({ ...publicEntry, role: 'ssh-public-key' });
+      artifactEntries.push(await writeArtifact(stage, { relativePath: 'signature/signer.pub', bytes: publicKey, role: 'ssh-public-key' }, fsApi, signal));
     }
-    const manifest = {
-      schemaVersion: 1,
-      kind: 'linmas-proof-manifest',
-      createdAt: now instanceof Date ? now.toISOString() : new Date(now).toISOString(),
-      source: { kind: source.kind, sha256: source.sourceSha256 },
-      receipt: { path: 'decision-receipt.json', sha256: receiptEntry.sha256 },
-      reports: [{ path: 'report.md', sha256: markdownEntry.sha256 }, { path: 'report.html', sha256: htmlEntry.sha256 }],
-      artifacts: artifactEntries,
-      signature: signingKey ? { format: 'ssh-sig', namespace: 'linmas-proof-v1', path: 'signature/manifest.sig', publicKeyPath: 'signature/signer.pub', principal: validatedReceipt.reviewer.principal } : null,
-      safetyBoundary: { satisfied: true, humanReviewRequired: true, statement: 'Human review remains required.' }
-    };
-    await writeJson(stage, 'manifest.json', manifest, fsApi, signal);
+    const manifest = buildManifest(source, artifactEntries, now, signingKey ? validatedReceipt.reviewer.principal : null);
+    await fsApi.writeFile(path.join(stage, 'manifest.json'), jsonBytes(manifest), { mode: 0o600, flag: 'wx' });
     if (signingKey) {
       throwIfAborted(signal);
       const signedManifest = await signManifest(path.join(stage, 'manifest.json'), path.resolve(signingKey), { fsApi });
@@ -86,6 +97,9 @@ export async function writeProofBundle(destination, source, receipt, { fsApi = f
       throwIfAborted(signal);
     }
     throwIfAborted(signal);
+    if (validateStage) await validateStage(stage);
+    throwIfAborted(signal);
+    if (!sameIdentity(stageIdentity, await fsApi.lstat(stage, { bigint: true }), stageHandle)) throw writeError('proof bundle staging directory changed');
     // The early lstat above is only a fast failure. On POSIX, rename() replaces
     // an existing EMPTY directory, so anything created at the destination since
     // then would be silently overwritten. Claim the destination exclusively
@@ -97,30 +111,53 @@ export async function writeProofBundle(destination, source, receipt, { fsApi = f
     if (platform !== 'win32') {
       claim = await claimDestination(resolved, fsApi);
       throwIfAborted(signal);
-      if (!await stillClaimed(resolved, claim, fsApi)) { claim = null; throw inputError('proof bundle destination already exists'); }
     }
+    // Settle lock cleanup, then recheck the POSIX claim immediately before rename.
+    // A process with access to the parent can still replace the claim in between.
+    try { await releaseLock(); }
+    catch (cause) { throw new CleanupError(cause); }
+    if (claim && !await stillClaimed(resolved, claim, fsApi)) { claim = null; throw inputError('proof bundle destination already exists'); }
+    throwIfAborted(signal);
+    // Rename is the commit point. Cancellation never removes a published bundle.
     try { await fsApi.rename(stage, resolved); }
     catch (cause) {
       if (cause?.code === 'ENOTEMPTY' || cause?.code === 'EEXIST') throw inputError('proof bundle destination already exists', cause);
       throw cause;
     }
     committed = true;
-    throwIfAborted(signal);
     return { path: resolved, manifest };
   } catch (cause) {
-    if (signal?.aborted) throw cancellationError();
-    if (cause instanceof ProofError) throw cause;
-    throw new ProofError(`proof bundle could not be written: ${cause.message}`, 'write', 2);
+    if (signal?.aborted && !(cause instanceof CleanupError)) failure = cancellationError();
+    else if (!stage || cause instanceof ProofError || cause?.toolCode || cause?.code === 'ABORT_ERR') failure = cause;
+    else failure = writeError(`proof bundle could not be written: ${cause.message}`, cause);
+    throw failure;
   } finally {
-    if (lock) {
-      try { await lock.close(); } catch {}
-      try { await fsApi.rm(lockPath, { force: true }); } catch {}
+    const cleanup = [];
+    if (lock) cleanup.push(releaseLock);
+    if (claim && !committed) cleanup.push(() => releaseClaim(resolved, claim, fsApi, path.join(path.dirname(resolved), `.${path.basename(resolved)}.${randomId()}.release`)));
+    if (stageCreated && !committed) cleanup.push(() => removeOwned(stage, stageIdentity, fsApi, 'staging directory',
+      (target) => stageIdentity ? fsApi.rm(target, { recursive: true }) : fsApi.rmdir(target), stageHandle));
+    if (stageHandle) cleanup.push(() => stageHandle.close());
+    const errors = [];
+    for (const remove of cleanup) {
+      try { await remove(); } catch (cause) { errors.push(cause); }
     }
-    if (committed && signal?.aborted) {
-      try { await fsApi.rm(resolved, { recursive: true, force: true }); } catch {}
+    if (errors.length && !committed) {
+      const releaseName = errors.find((error) => error instanceof CleanupError && error.releaseName)?.releaseName;
+      throw new CleanupError(new AggregateError(failure ? [failure, ...errors] : errors), releaseName);
     }
-    if (claim && !committed) await releaseClaim(resolved, claim, fsApi, path.join(parent, `.${path.basename(resolved)}.${randomId()}.release`));
-    try { await fsApi.rm(stage, { recursive: true, force: true }); } catch {}
+  }
+}
+
+async function removeOwned(target, owned, fsApi, label, remove, pinned) {
+  try {
+    // Without an identity, staging cleanup uses only a non-recursive rmdir.
+    if (owned && !sameIdentity(owned, await fsApi.lstat(target, { bigint: true }), pinned)) {
+      throw writeError(`proof bundle ${label} changed before cleanup`);
+    }
+    await remove(target);
+  } catch (cause) {
+    if (cause?.code !== 'ENOENT') throw cause;
   }
 }
 
@@ -131,24 +168,67 @@ async function claimDestination(target, fsApi) {
     throw cause;
   }
   try {
-    return identity(await fsApi.lstat(target, { bigint: true }));
+    const stat = await fsApi.lstat(target, { bigint: true });
+    if (!stat.isDirectory() || stat.ino === 0n) throw writeError('proof bundle destination claim identity could not be established');
+    return identity(stat);
   } catch (cause) {
-    // The claim vanished at once; nothing of ours is left to release.
-    throw inputError('proof bundle destination already exists', cause);
+    try { await fsApi.rmdir(target); }
+    catch (error) {
+      if (['ENOTDIR', 'ENOTEMPTY', 'EEXIST'].includes(error?.code)) throw inputError('proof bundle destination already exists', error);
+      if (error?.code !== 'ENOENT') throw new CleanupError(new AggregateError([cause, error]));
+    }
+    if (cause?.code === 'ENOENT') throw inputError('proof bundle destination already exists', cause);
+    throw cause;
   }
 }
 
-// dev+ino identify the directory; ctimeNs also catches a replacement that
-// reused the inode number where the filesystem has fine-grained timestamps.
-function identity(stat) { return { dev: stat.dev, ino: stat.ino, ctimeNs: stat.ctimeNs }; }
+// dev+ino and stable birthtimeNs identify an entry across a rename. If Linux
+// reports ctime as birthtime, a held handle prevents inode reuse instead.
+// ctimeNs also checks that an empty destination claim has not changed before the move.
+function identity(stat) { return { dev: stat.dev, ino: stat.ino, birthtimeNs: stat.birthtimeNs, ctimeNs: stat.ctimeNs }; }
+
+function sameInode(owned, current) {
+  return owned.ino !== 0n && owned.dev === current.dev && owned.ino === current.ino;
+}
+
+function sameIdentity(owned, current, pinned) {
+  return sameInode(owned, current) && (Boolean(pinned) || owned.birthtimeNs === current.birthtimeNs);
+}
+
+function birthtimeMayBeCtime(stat) {
+  return process.platform === 'linux' && stat.birthtimeNs === stat.ctimeNs;
+}
+
+async function pinDirectory(target, checked, fsApi, onPinError) {
+  // Linux libuv can report 0 or fall back to ctime for an unavailable birthtime.
+  // Pin the inode when birthtime is unavailable or can track ctime, which
+  // changes on writes and rename. The open handle prevents inode reuse.
+  if (process.platform !== 'linux' || (checked.birthtimeNs !== 0n && !birthtimeMayBeCtime(checked))) return;
+  const { O_RDONLY, O_DIRECTORY, O_NOFOLLOW } = fs.constants;
+  let handle;
+  let current;
+  try {
+    handle = await fsApi.open(target, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    current = await handle.stat({ bigint: true });
+    if (!sameIdentity(checked, current) || checked.ctimeNs !== current.ctimeNs) throw writeError('proof bundle directory changed before it could be pinned');
+    return handle;
+  } catch (cause) {
+    try { await handle?.close(); }
+    catch (error) { throw new CleanupError(new AggregateError([cause, error])); }
+    if (!current && onPinError) return onPinError(cause);
+    throw cause;
+  }
+}
 
 async function stillClaimed(target, claim, fsApi) {
   try {
     const stat = await fsApi.lstat(target, { bigint: true });
     if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
-    const current = identity(stat);
-    return current.dev === claim.dev && current.ino === claim.ino && current.ctimeNs === claim.ctimeNs;
-  } catch { return false; }
+    return sameIdentity(claim, stat) && stat.ctimeNs === claim.ctimeNs;
+  } catch (cause) {
+    if (cause?.code === 'ENOENT') return false;
+    throw cause;
+  }
 }
 
 // Remove only the empty directory this process created. Removing it in place
@@ -158,27 +238,63 @@ async function stillClaimed(target, claim, fsApi) {
 // there and removed with a non-recursive rmdir only if it is ours and still
 // empty. Anything else (a directory put in our place, or our claim after
 // another process wrote into it) is moved back to the destination.
-// The full identity (with ctimeNs) is checked before the move; after it only
-// dev+ino are compared, because rename may update the directory's ctime.
+// The full identity (with ctimeNs) is checked before the move. The check after
+// the move omits ctimeNs because rename may update it.
 async function releaseClaim(target, claim, fsApi, privatePath) {
+  if (!await stillClaimed(target, claim, fsApi)) return;
+  const handle = await pinDirectory(target, claim, fsApi, async (cause) => {
+    // Use the same in-place fallback as a failed move aside.
+    // stillClaimed treats a missing destination as not claimed, so any pin
+    // failure, including ENOENT from the handle, is safe to re-check here.
+    if (await stillClaimed(target, claim, fsApi)) await removeEmptyClaim(target, fsApi);
+    return null;
+  }).catch((cause) => {
+    if (cause?.code !== 'ENOENT') throw cause;
+    return null;
+  });
+  if (handle === null) return;
+  let moveError;
+  try { await moveAndReleaseClaim(target, claim, fsApi, privatePath, handle); }
+  catch (cause) { moveError = cause; throw cause; }
+  finally {
+    try { await handle?.close(); }
+    catch (cause) {
+      if (moveError instanceof CleanupError && moveError.releaseName) {
+        throw new CleanupError(new AggregateError([moveError, cause]), moveError.releaseName);
+      }
+      throw cause;
+    }
+  }
+}
+
+async function moveAndReleaseClaim(target, claim, fsApi, privatePath, handle) {
   try {
-    if (!await stillClaimed(target, claim, fsApi)) return;
     await fsApi.rename(target, privatePath);
   } catch (cause) {
     // If the claim cannot be moved aside, fall back to the in-place check and
     // rmdir (a short check-then-act window) rather than leave the claim behind.
-    if (cause?.code !== 'ENOENT') { try { if (await stillClaimed(target, claim, fsApi)) await fsApi.rmdir(target); } catch {} }
+    if (cause?.code !== 'ENOENT' && await stillClaimed(target, claim, fsApi)) {
+      await removeEmptyClaim(target, fsApi);
+    }
     return;
   }
+  let inspectionError;
   try {
     const stat = await fsApi.lstat(privatePath, { bigint: true });
-    if (stat.isDirectory() && !stat.isSymbolicLink() && stat.dev === claim.dev && stat.ino === claim.ino) {
-      await fsApi.rmdir(privatePath);
-      return;
-    }
-  } catch {}
+    if (stat.isDirectory() && sameIdentity(claim, stat, handle) && await removeEmptyClaim(privatePath, fsApi)) return;
+  } catch (cause) {
+    if (cause?.code === 'ENOENT') return;
+    inspectionError = cause;
+  }
   // Not ours, or no longer empty: put it back without replacing anything.
-  await putBack(privatePath, target, fsApi);
+  try { await putBack(privatePath, target, fsApi); }
+  catch (cause) {
+    // Report the private name unless the entry is known to be gone.
+    try { await fsApi.lstat(privatePath); }
+    catch (error) { if (error?.code === 'ENOENT') throw cause; }
+    throw new CleanupError(cause, path.basename(privatePath));
+  }
+  if (inspectionError) throw inspectionError;
 }
 
 // A plain rename back could replace an empty directory that a third party
@@ -190,18 +306,71 @@ async function releaseClaim(target, claim, fsApi, privatePath) {
 // name: moved, never deleted.
 async function putBack(privatePath, target, fsApi) {
   let stat;
-  try { stat = await fsApi.lstat(privatePath); } catch { return; }
+  try { stat = await fsApi.lstat(privatePath, { bigint: true }); }
+  catch (cause) { if (cause?.code === 'ENOENT') return; throw cause; }
   if (!stat.isDirectory()) {
-    try { await fsApi.link(privatePath, target); } catch { return; }
-    try { await fsApi.unlink(privatePath); } catch {}
+    await fsApi.link(privatePath, target);
+    // link can update ctime. Use the new link as the identity reference when
+    // birthtime could have changed with it.
+    const linked = birthtimeMayBeCtime(stat) ? await fsApi.lstat(target, { bigint: true }) : stat;
+    if (!sameIdentity(stat, linked) &&
+        !(sameInode(stat, linked) && birthtimeMayBeCtime(linked) && linked.nlink === stat.nlink + 1n)) {
+      throw writeError('proof bundle release entry changed during put-back');
+    }
+    await removeOwned(privatePath, identity(linked), fsApi, 'release entry', (entry) => fsApi.unlink(entry));
     return;
   }
-  try { await fsApi.mkdir(target, { mode: 0o700 }); } catch { return; }
+  const claim = await claimDestination(target, fsApi);
+  if (!await stillClaimed(target, claim, fsApi)) throw writeError('proof bundle destination claim changed during put-back');
   try { await fsApi.rename(privatePath, target); }
-  catch { try { await fsApi.rmdir(target); } catch {} }
+  catch (cause) {
+    if (await stillClaimed(target, claim, fsApi)) await removeEmptyClaim(target, fsApi);
+    throw cause;
+  }
 }
 
-async function writeArtifact(root, relativePath, bytes, fsApi, signal) {
+async function removeEmptyClaim(target, fsApi) {
+  try { await fsApi.rmdir(target); return true; }
+  catch (cause) {
+    if (cause?.code === 'ENOENT') return true;
+    if (cause?.code === 'ENOTEMPTY' || cause?.code === 'EEXIST') return false;
+    throw cause;
+  }
+}
+
+function bundleFiles(source, receipt) {
+  const reports = renderProofReports({ source, receipt });
+  return [
+    ...source.evidenceFiles.map((file) => ({ ...file, role: 'source-evidence' })),
+    { relativePath: 'decision-receipt.json', bytes: jsonBytes(receipt), role: 'human-decision-receipt' },
+    { relativePath: 'report.md', bytes: Buffer.from(reports.markdown), role: 'report-markdown' },
+    { relativePath: 'report.html', bytes: Buffer.from(reports.html), role: 'report-html' }
+  ];
+}
+
+function buildManifest(source, artifacts, now, principal = null) {
+  const receipt = artifacts.find(({ role }) => role === 'human-decision-receipt');
+  const reports = artifacts.filter(({ role }) => role === 'report-markdown' || role === 'report-html');
+  return {
+    schemaVersion: 1,
+    kind: 'linmas-proof-manifest',
+    createdAt: now instanceof Date ? now.toISOString() : new Date(now).toISOString(),
+    source: { kind: source.kind, sha256: source.sourceSha256 },
+    receipt: { path: receipt.path, sha256: receipt.sha256 },
+    reports: reports.map(({ path, sha256 }) => ({ path, sha256 })),
+    artifacts,
+    signature: principal === null ? null : { format: 'ssh-sig', namespace: 'linmas-proof-v1', path: 'signature/manifest.sig', publicKeyPath: 'signature/signer.pub', principal },
+    safetyBoundary: { satisfied: true, humanReviewRequired: true, statement: 'Human review remains required.' }
+  };
+}
+
+function artifactEntry({ relativePath, bytes, role }, digest) {
+  return { path: relativePath, bytes: bytes.byteLength, sha256: digest, mediaType: mediaType(relativePath), role };
+}
+
+async function writeArtifact(root, file, fsApi, signal) {
+  throwIfAborted(signal);
+  const { relativePath, bytes } = file;
   throwIfAborted(signal);
   if (!safeRelativePath(relativePath)) throw inputError('proof artifact path is unsafe');
   const target = path.join(root, ...relativePath.split('/'));
@@ -209,14 +378,10 @@ async function writeArtifact(root, relativePath, bytes, fsApi, signal) {
   throwIfAborted(signal);
   await fsApi.writeFile(target, bytes, { mode: 0o600, flag: 'wx' });
   throwIfAborted(signal);
-  return { path: relativePath, bytes: bytes.byteLength, sha256: sha256(bytes), mediaType: mediaType(relativePath) };
+  return artifactEntry(file, sha256(bytes));
 }
 
-async function writeJson(root, relativePath, value, fsApi, signal) {
-  throwIfAborted(signal);
-  await fsApi.writeFile(path.join(root, relativePath), `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
-  throwIfAborted(signal);
-}
+function jsonBytes(value) { return Buffer.from(`${JSON.stringify(value, null, 2)}\n`); }
 
 function throwIfAborted(signal) {
   if (!signal?.aborted) return;
@@ -248,5 +413,14 @@ async function canonicalParent(target, fsApi) {
   }
 }
 
-async function safeLstat(target, fsApi) { try { return await fsApi.lstat(target); } catch (cause) { if (cause?.code === 'ENOENT') throw cause; throw inputError('proof bundle path could not be inspected', cause); } }
+async function safeLstat(target, fsApi, options) { try { return await fsApi.lstat(target, options); } catch (cause) { if (cause?.code === 'ENOENT') throw cause; throw inputError('proof bundle path could not be inspected', cause); } }
 function inputError(message, cause) { const error = new ProofError(message, 'input', 2); if (cause) error.cause = cause; return error; }
+function writeError(message, cause) { const error = new ProofError(message, 'write', 2); if (cause) error.cause = cause; return error; }
+
+class CleanupError extends ProofError {
+  constructor(cause, releaseName) {
+    super(`proof bundle could not be written: cleanup failed${releaseName ? ` (${releaseName})` : ''}`, 'write', 2);
+    this.cause = cause;
+    this.releaseName = releaseName;
+  }
+}

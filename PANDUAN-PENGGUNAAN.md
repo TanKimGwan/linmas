@@ -33,7 +33,7 @@ Codex adalah integrasi native utama dan jalur referensi untuk OpenAI Build Week 
 | AI agent atau surface | Tingkat kompatibilitas | Surface Linmas yang tersedia |
 | --- | --- | --- |
 | Codex | **Utama / native** | Plugin Git marketplace, sebelas skill, tujuh native MCP tool, managed skill directory, dan review melalui provider Codex. |
-| Claude Code | **Adapter instalasi terkelola** | Managed installation sebelas skill. Provider Claude API merupakan integrasi terpisah dan bukan bukti perilaku runtime Claude Code. Registrasi native Linmas MCP plugin untuk Claude Code tidak diklaim. |
+| Claude Code | **Adapter instalasi terkelola** | Installer mengelola sebelas skill. Registrasi MCP opsional tersedia dari source checkout dan pada rilis berikutnya. Provider Claude API adalah integrasi terpisah. Dukungan form elicitation di Claude Code masih belum diverifikasi. |
 | Gemini CLI dan AI coding agent lain | **Portabel / manual** | Import atau adaptasi instruksi `skills/linmas-*/SKILL.md` jika agent mendukung project instruction atau user instruction yang setara. Belum ada installer, provider adapter, registrasi MCP, atau klaim parity khusus Gemini. |
 
 Kompatibilitas portabel mencakup isi instruksi defensif, bukan instalasi otomatis atau perilaku runtime yang identik. Human review, otorisasi, dan safety boundary Linmas tetap berlaku pada setiap host.
@@ -151,6 +151,8 @@ Native MCP server menyediakan tepat tujuh tool:
 
 Setelah `linmas_review_execute` mengembalikan hasil, teruskan `reviewReference.handle` sebagai `review_handle` dan `reviewReference.capsuleDigest` sebagai `capsule_digest` ke `linmas_review_decide`. Jangan mengirim `review_result` dari caller; flow keputusan menggunakan reference process-local dan digest yang harus sama persis.
 
+Dari source checkout ini, `linmas_proof_create` menerima file capsule atau direktori sealed scan Codex Security sebagai `source_path`. Setelah penulisan bundle dimulai, pemanggilan dapat melewati `timeout_ms`. Lihat [kontrak error MCP](mcp/ERRORS.md) untuk batas dan kode error-nya.
+
 Untuk me-refresh instalasi marketplace yang mengikuti ref bergerak seperti
 `main`, jalankan:
 
@@ -180,7 +182,7 @@ Ini adalah instalasi plugin marketplace Codex. Linmas tidak otomatis muncul di k
 
 ## Instalasi managed skill dengan Linmas
 
-Jalankan `npx --yes linmas@0.9.3 install` untuk membuka wizard interaktif. Untuk memilih scope project dan metode secara eksplisit:
+Paket npm 0.9.3 hanya memasang skill. Jalankan `npx --yes linmas@0.9.3 install` untuk membuka wizard interaktif. Untuk memilih scope project dan metode secara eksplisit:
 
 ```bash
 npx --yes linmas@0.9.3 install --skill linmas-secure-code-reviewer --agent claude --scope project --project "$PWD" --method symlink --yes
@@ -191,8 +193,8 @@ Dari source checkout ini, installer native mengelola skill untuk Claude Code dan
 Lihat preview instalasi project dengan symlink, lalu konfirmasi:
 
 ```bash
-node bin/linmas.mjs install --skill linmas-secure-code-reviewer --agent claude --scope project --method symlink --dry-run
-node bin/linmas.mjs install --skill linmas-secure-code-reviewer --agent claude --scope project --method symlink --yes
+node bin/linmas.mjs install --skill linmas-secure-code-reviewer --agent claude --scope project --project /path/to/project --method symlink --dry-run
+node bin/linmas.mjs install --skill linmas-secure-code-reviewer --agent claude --scope project --project /path/to/project --method symlink --yes
 ```
 
 Gunakan `--agent codex` atau ulangi `--agent` untuk memilih kedua host. `--all` memilih semua skill Linmas, bukan semua host. `--method copy` membuat file terpisah; `--method symlink` menyimpan satu payload permanen di `.agents/skills` dan memasang symlink relatif untuk Claude. Karena `.agents` adalah folder discovery bersama, harness kompatibel lain dapat melihat payload tersebut.
@@ -205,7 +207,27 @@ node bin/linmas.mjs uninstall --skill linmas-secure-code-reviewer --agent claude
 node bin/linmas.mjs uninstall --skill linmas-secure-code-reviewer --agent claude --scope project --project /path/to/project --yes
 ```
 
-Edit lokal dan file tanpa catatan ownership Linmas yang valid akan dipertahankan. `--yes` tidak menyetujui penggantian file yang diubah atau unmanaged; gunakan preview interaktif dan konfirmasi backup. Installer ini menulis file skill dan manifest miliknya; installer tidak memasang plugin MCP Codex, credential, hooks, atau kebijakan repository. Skill yang memerlukan `linmas_review_decide` membutuhkan plugin MCP Linmas untuk memakai tool tersebut; file skill saja tidak menyediakan MCP server.
+Edit lokal dan file tanpa catatan ownership Linmas yang valid akan dipertahankan. `--yes` mengonfirmasi preview, termasuk registrasi MCP. Penggantian file yang diubah atau unmanaged memerlukan konfirmasi backup interaktif. Gunakan `--no-mcp` untuk memasang skill saja atau `--dry-run` untuk melihat preview. Jika percobaan registrasi gagal, skill yang sudah dipasang tetap tersedia. Kode keluar bergantung pada jenis kegagalan yang dijelaskan di bawah. Jika entri MCP `linmas` sudah ada di luar pengelolaan Linmas, perintah install mempertahankan entri, melaporkan konflik, dan keluar dengan kode nonnol saat setup MCP dikonfirmasi. Gunakan `--no-mcp` untuk memasang skill tanpa memeriksa entri tersebut. Pasang plugin MCP Codex melalui marketplace.
+
+Dari source checkout ini dan pada rilis berikutnya, installer menawarkan registrasi server stdio `linmas` melalui CLI Claude Code. Scope global Linmas memakai scope `user` Claude. Scope `project` menambahkan entri ke `.mcp.json` di proyek dan Claude Code mungkin meminta persetujuan. Installer menyalin runtime ke direktori privat di bawah `.agents` dan mendaftarkan path absolut ke `.agents/linmas-mcp/mcp/server.mjs`. Claude Code menjalankan server dengan `node` dari PATH-nya.
+
+Pada setup pertama dengan konfigurasi yang tidak ambigu, install mempertahankan skill tanpa menyisakan runtime atau catatan MCP dan keluar dengan kode 0 jika `claude` tidak ada di PATH atau spawn gagal dengan `ENOENT`, `ENOEXEC`, atau `EACCES`. Hasil yang sama berlaku jika `add-json` keluar dengan kode 126 atau 127 tanpa mendaftarkan entri, lalu probe `claude --version` juga gagal dijalankan atau keluar dengan kode 126 atau 127. Jalankan ulang `linmas install` setelah Claude Code berfungsi. Jika percobaan registrasi gagal saat catatan MCP dan runtime yang utuh sudah ada, install mempertahankan keduanya dan keluar dengan kode 0 hanya jika `claude` tidak ditemukan di PATH atau spawn gagal dengan `ENOENT`. Kegagalan registrasi lainnya keluar dengan kode bukan nol dan mempertahankan runtime serta catatan. Install tetap memeriksa runtime yang tercatat saat `claude` tidak ditemukan dan mencetak langkah pemulihan jika runtime berubah, diganti, atau hilang. Jika install memastikan runtime dan entri pada scope yang dipilih sama-sama sudah hilang, catatan usang dihapus tanpa langkah pemulihan. Untuk scope global, konfigurasi user harus dapat dipastikan.
+
+Linmas mencari kandidat konfigurasi user Claude lain (`.config.json` atau `.claude*.json` lain) di `$CLAUDE_CONFIG_DIR` (atau `$HOME` jika variabel itu tidak disetel), `$HOME`, dan `$HOME/.claude`. Adanya kandidat atau direktori yang tidak bisa dibaca memblokir setup dan cleanup MCP global. Linmas menampilkan path terkait dan mempertahankan data MCP yang sudah ada. Doctor melaporkan konfigurasi sebagai belum terverifikasi dan keluar dengan kode 0. Hapus atau gabungkan konfigurasi yang tidak terpakai, atau gunakan `--scope project` atau `--no-mcp` saat install.
+
+Entri yang Anda daftarkan sendiri tidak memiliki install ID Linmas dan tetap menjadi milik Anda. Linmas membersihkan registrasi dan runtime-nya saat managed skill Claude terakhir di scope tersebut dihapus. Claude Code menghapus entri MCP berdasarkan nama, jadi pastikan tidak ada proses lain yang mengubah konfigurasi Claude selama uninstall. Gunakan `linmas doctor --scope project|global` untuk memeriksa entri dan runtime. Perintah install yang sama memperbarui runtime terkelola yang tidak diubah pengguna. Linmas mempertahankan runtime yang diubah atau diganti dan mencetak langkah pemulihan. Restart sesi Claude Code setelah refresh.
+
+Registrasi dan runtime bergantung pada mesin serta path checkout. Tambahkan `.agents/linmas-mcp` dan `.agents/.linmas-mcp-*` ke `.gitignore` proyek. Jangan commit entri `linmas` di `.mcp.json`. Uninstall sebelum memindahkan proyek dan pasang ulang di setiap checkout. Setelah uninstall, Claude Code dapat menyisakan objek `mcpServers` kosong di `.mcp.json`.
+
+Untuk uninstall, gunakan checkout dan direktori konfigurasi Claude yang sama. Setelah entri dihapus manual, cleanup bisa selesai tanpa CLI Claude jika Linmas bisa memastikan entri sudah hilang. Jika kandidat konfigurasi memblokir cleanup, periksa path runtime dan install ID yang tercatat, hapus entri jika milik instalasi ini, lalu cadangkan dan hapus atau gabungkan konfigurasi yang tidak terpakai. Ulangi uninstall dengan scope yang sama atau gunakan perintah scoped yang dicetak setelah uninstall legacy.
+
+Uninstall keluar dengan kode nonnol serta mempertahankan runtime dan catatan jika `args` pada entri lain memuat path server yang sama persis dengan yang tercatat. Linmas memeriksa entri lain di tingkat atas pada `.mcp.json` proyek atau `.claude.json` global. Pada file global, Linmas juga memeriksa entri di bawah `projects.*.mcpServers`. Hapus entri yang disebutkan atau arahkan ke path lain, lalu ulangi uninstall. Periksa profil Claude di direktori lain dan `.mcp.json` milik proyek lain sebelum uninstall. Referensi di luar cakupan ini bisa tertinggal setelah runtime dihapus.
+
+Jika registrasi global masih menunggu verifikasi dan entri `linmas` absen dari file utama, uninstall keluar dengan kode nonnol serta mempertahankan runtime dan catatan. Temukan file yang benar-benar digunakan Claude Code dan hapus entri `linmas` jika milik Anda. Pastikan Claude Code menggunakan file utama, lalu ulangi `linmas install` global yang sama untuk mengevaluasi ulang catatan, atau hapus secara manual runtime di path yang dicetak Linmas.
+
+Jika perlu menghapus entri yang sudah dipastikan milik instalasi ini, jalankan `claude mcp remove --scope project linmas` dari direktori proyek untuk scope project, atau `claude mcp remove --scope user linmas` dari home dengan direktori konfigurasi Claude yang sama untuk scope global. Jika proyek berpindah, runtime berubah, atau runtime lama perlu dimigrasikan, cadangkan path MCP yang disebutkan installer, hapus entri jika milik checkout ini, lalu ulangi perintah install semula. Skill yang terpasang tetap tersedia. Gunakan `linmas doctor` untuk menemukan path staging yang tertinggal dan pindahkan setelah memastikan path tersebut sudah tidak digunakan.
+
+Smoke test manual pada Claude Code 2.1.332, Linux, dan Node.js 24 menggunakan scope project dan layout runtime berbasis symlink. Claude Code menampilkan tujuh tool. Uninstall menghapus entri `linmas` dan menyisakan `{"mcpServers": {}}` di `.mcp.json`.
 
 Perintah install/uninstall lama tanpa opsi scope dan manifest host versi 1 tetap tersedia. Untuk migrasi Claude global, perintah legacy dan installer managed memakai lokasi yang sama, `$CLAUDE_CONFIG_DIR/skills/<skill>` (default `$HOME/.claude/skills/<skill>`). Arsipkan dan verifikasi direktori serta manifest legacy, hapus entri v1, lalu pasang salinan global managed; menjalankan uninstall legacy setelah install scoped dapat menghapus salinan pengganti. Untuk instalasi legacy Claude Code, buat lalu verifikasi arsip pada sistem POSIX:
 
@@ -249,7 +271,7 @@ npx --yes skills@1.7.6 remove linmas-secure-code-reviewer --agent claude-code --
 
 Argumen repository mengikuti ref remote default; pin versi hanya berlaku pada CLI. Jalur ini memasang file skill saja dan tidak mengatur MCP Linmas. Gunakan jalur marketplace Codex di atas untuk plugin dan MCP tools.
 
-Live execution melalui provider Claude adalah surface opt-in yang terpisah. Jalur itu membutuhkan `ANTHROPIC_API_KEY`, model eksplisit melalui `LINMAS_EVAL_MODEL` atau CLI, serta konfirmasi sebelum input yang disebutkan keluar dari komputer. Instalasi skill tidak mentransmisikan data review.
+Live execution melalui provider Claude adalah surface opt-in yang terpisah. Jalur itu membutuhkan `ANTHROPIC_API_KEY`, model eksplisit melalui `LINMAS_EVAL_MODEL` atau CLI, serta konfirmasi sebelum input yang disebutkan keluar dari komputer. Instalasi skill tidak mentransmisikan data review. Pada paket 0.9.3 yang dipublikasikan, provider Claude melaporkan `authMode` sebagai `api-key`, nilai yang ditolak validator capsule, sehingga review Claude yang membuat capsule (`--capsule` di CLI atau `linmas_review_execute` di MCP) gagal validasi capsule setelah provider merespons. Source checkout ini melaporkan `apiKey`, yang diterima validator.
 
 ## Menggunakan Linmas dengan Gemini atau AI coding agent lain
 
@@ -349,7 +371,7 @@ Tentukan specialist Linmas yang harus mereview lebih dulu. Jelaskan alasannya, s
 Jangan mengubah file, menjalankan test, atau memanggil provider live.
 ```
 
-**Hasil yang diharapkan:** satu skill terbaik, alasan pemilihan, satu alternatif yang relevan, dan konteks berikutnya yang perlu dikumpulkan.
+**Hasil yang diharapkan:** satu skill terbaik, alasan pemilihan, satu alternatif yang relevan, dan konteks berikutnya yang perlu dikumpulkan. Dari source checkout ini, router menyebut paling banyak satu skill utama dan satu alternatif. Jika domain, target, dan tujuan sama sekali tidak diketahui, router tidak memberi rekomendasi dan hanya mengajukan pertanyaan klarifikasi.
 
 ### 2. Secure Code Reviewer
 
@@ -362,7 +384,7 @@ Gunakan `linmas:linmas-secure-code-reviewer`.
 
 Scope berwenang: hanya file `user-route.diff` yang terlampir.
 Review alur data dari parameter HTTP ke query database, termasuk risiko injection, authorization, error handling, dan data minimization.
-Kembalikan Scope and assumptions, Findings dengan evidence dan severity, Recommended deterministic checks, dan Safety boundary. Pisahkan Confirmed finding, Needs validation, dan Recommendation. Jangan mengeksploitasi endpoint atau mengubah patch.
+Kembalikan Scope and assumptions, Findings dengan evidence dan severity, Open questions, Recommended deterministic checks, dan Safety boundary. Pisahkan Confirmed finding, Needs validation, dan Recommendation. Jangan mengeksploitasi endpoint atau mengubah patch.
 ```
 
 **Hasil yang diharapkan:** finding berbasis evidence, remediasi praktis, dan test untuk memverifikasi perbaikan.

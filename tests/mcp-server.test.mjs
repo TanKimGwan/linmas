@@ -601,17 +601,242 @@ test('proof create requires explicit write confirmation and verifies its own res
       statement: 'No action is recorded.',
       confirm_write: false
     };
+    const entries = (await fs.readdir(root)).sort();
     const prepared = await dispatch('linmas_proof_create', args);
     assert.equal(prepared.status, 'prepared');
-    await assert.rejects(fs.lstat(path.join(root, 'new-bundle')));
+    assert.equal(prepared.write.confirmed, false);
+    assert.deepEqual((await fs.readdir(root)).sort(), entries);
     const executed = await dispatch('linmas_proof_create', { ...args, confirm_write: true });
     assert.equal(executed.status, 'executed');
     assert.equal(executed.proofOfImpact, 'not_claimed');
     assert.equal(executed.verification.integrity, 'valid');
+    const reopened = await dispatch('linmas_proof_verify', { workspace_root: root, bundle_path: 'new-bundle' });
+    assert.equal(reopened.status, 'verified');
+    assert.equal(reopened.verification.integrity, 'valid');
+    assert.equal(reopened.verification.manifestSha256, executed.verification.manifestSha256);
     await assert.rejects(dispatch('linmas_proof_create', { ...args, confirm_write: true }), /already exists|WRITE_TARGET_EXISTS/);
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
+});
+
+test('proof prepare and execute both reject a receipt missing a source finding', async (t) => {
+  const root = await setup();
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  await fs.writeFile(path.join(root, 'before.json'), JSON.stringify(capsule({ findings: [reviewFinding('F-1', 'High')] })));
+  const entries = (await fs.readdir(root)).sort();
+  const server = createStdioServer();
+  for (const confirmWrite of [false, true]) {
+    const response = await server.handle({
+      jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'linmas_proof_create', arguments: {
+        workspace_root: root, source_path: 'before.json', bundle_path: 'bundle', confirm_write: confirmWrite,
+        reviewer: { label: 'Fixture', principal: null }, findings: [], statement: 'Review remains required.'
+      } }
+    });
+    assert.equal(response.result.isError, true);
+    assert.equal(response.result.structuredContent.error.code, 'INPUT_FIELD_INVALID');
+    assert.deepEqual((await fs.readdir(root)).sort(), entries);
+  }
+});
+
+test('only proof operations require the workspace root to report a usable inode', async (t) => {
+  const root = await setup();
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const canonical = await fs.realpath(root);
+  const lstat = fs.lstat;
+  t.mock.method(fs, 'lstat', async (target, options) => {
+    const stat = await lstat(target, options);
+    if (target === canonical) stat.ino = options?.bigint ? 0n : 0;
+    return stat;
+  });
+  const dispatch = createLinmasDispatcher();
+  const prepared = await dispatch('linmas_review_prepare', { workspace_root: canonical, input_text: 'fixture' });
+  assert.equal(prepared.status, 'prepared');
+  await assert.rejects(dispatch('linmas_proof_verify', { workspace_root: canonical, bundle_path: 'bundle' }), {
+    toolCode: 'invalid_path', message: /workspace_root changed/
+  });
+});
+
+test('MCP capsule proof checks the source location again after reading the descriptor', async (t) => {
+  const fixture = await setup();
+  t.after(() => fs.rm(fixture, { recursive: true, force: true }));
+  const root = await fs.realpath(fixture);
+  const source = path.join(root, 'before.json');
+  const open = fs.open;
+  const realpath = fs.realpath;
+  let openedHandle;
+  let readBytes = false;
+  t.mock.method(fs, 'realpath', (target) => readBytes && target === source
+    ? Promise.resolve(path.join(root, 'after.json'))
+    : realpath(target));
+  t.mock.method(fs, 'open', async (target, ...args) => {
+    const handle = await open(target, ...args);
+    if (target !== source) return handle;
+    openedHandle = handle;
+    const read = handle.read.bind(handle);
+    t.mock.method(handle, 'read', async (...params) => {
+      const result = await read(...params);
+      readBytes ||= result.bytesRead > 0;
+      return result;
+    });
+    return handle;
+  });
+  const dispatch = createLinmasDispatcher();
+  await assert.rejects(dispatch('linmas_proof_create', {
+    workspace_root: root, source_path: 'before.json', bundle_path: 'bundle', confirm_write: true,
+    reviewer: { label: 'Fixture', principal: null }, findings: [], statement: 'Review remains required.'
+  }), { toolCode: 'invalid_path', message: /changed after inspection/ });
+  assert.equal(readBytes, true);
+  assert.equal(openedHandle.fd, -1);
+  await assert.rejects(fs.lstat(path.join(root, 'bundle')), { code: 'ENOENT' });
+});
+
+test('MCP capsule proof classifies source filesystem failures', async (t) => {
+  const fixture = await setup();
+  t.after(() => fs.rm(fixture, { recursive: true, force: true }));
+  const root = await fs.realpath(fixture);
+  const source = path.join(root, 'before.json');
+  const dispatch = createLinmasDispatcher();
+  const create = (sourcePath = 'before.json') => dispatch('linmas_proof_create', {
+    workspace_root: root, source_path: sourcePath, bundle_path: 'bundle', confirm_write: true,
+    reviewer: { label: 'Fixture', principal: null }, findings: [], statement: 'Review remains required.'
+  });
+  const error = (code) => Object.assign(new Error(`synthetic ${code}`), { code });
+  const invalidPath = (code) => (cause) => {
+    assert.equal(cause.toolCode, 'invalid_path');
+    assert.equal(cause.cause?.code, code);
+    return true;
+  };
+  await t.test('a file in an intermediate path component', async () => {
+    // Windows reports a path through a regular file as ENOENT; POSIX reports ENOTDIR.
+    await assert.rejects(create('before.json/child'), invalidPath(process.platform === 'win32' ? 'ENOENT' : 'ENOTDIR'));
+  });
+  await t.test('capsule loader lstat denied', async (t) => {
+    const lstat = fs.lstat;
+    let pathInspections = 0;
+    t.mock.method(fs, 'lstat', (target, options) => target === source && !options?.bigint && ++pathInspections === 2
+      ? Promise.reject(error('EACCES')) : lstat(target, options));
+    await assert.rejects(create(), invalidPath('EACCES'));
+  });
+  await t.test('capsule disappears before its file handle is opened', async (t) => {
+    const open = fs.open;
+    t.mock.method(fs, 'open', async (target, ...args) => {
+      if (target === source) await fs.unlink(source);
+      return open(target, ...args);
+    });
+    await assert.rejects(create(), invalidPath('ENOENT'));
+  });
+  await assert.rejects(fs.lstat(path.join(root, 'bundle')), { code: 'ENOENT' });
+});
+
+test('MCP proof create settles timeout cleanup before returning', async (t) => {
+  const fixture = await setup();
+  t.after(() => fs.rm(fixture, { recursive: true, force: true }));
+  const root = await fs.realpath(fixture);
+  const entries = (await fs.readdir(root)).sort();
+  const server = createStdioServer();
+  const create = async (bundlePath) => (await server.handle({
+    jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'linmas_proof_create', arguments: {
+      workspace_root: root, source_path: 'before.json', bundle_path: bundlePath, confirm_write: true, timeout_ms: 100,
+      reviewer: { label: 'Fixture', principal: null }, findings: [], statement: 'Review remains required.'
+    } }
+  })).result.structuredContent;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const mkdir = fs.mkdir;
+  const claim = t.mock.method(fs, 'mkdir', async (target, ...args) => {
+    const result = await mkdir(target, ...args);
+    if (process.platform !== 'win32' ? target === path.join(root, 'cancelled') : target.endsWith('.staging')) t.mock.timers.tick(100);
+    return result;
+  });
+  assert.equal((await create('cancelled')).error?.code, 'MCP_TIMEOUT');
+  assert.deepEqual((await fs.readdir(root)).sort(), entries);
+  claim.mock.restore();
+
+  const writeFile = fs.writeFile;
+  const lateWrite = t.mock.method(fs, 'writeFile', async (target, ...args) => {
+    if (target.includes('.late-io.') && target.endsWith('report.md')) {
+      t.mock.timers.tick(100);
+      throw Object.assign(new Error('synthetic late write error'), { code: 'EIO' });
+    }
+    return writeFile(target, ...args);
+  });
+  assert.equal((await create('late-io')).error?.code, 'MCP_TIMEOUT');
+  assert.deepEqual((await fs.readdir(root)).sort(), entries);
+  lateWrite.mock.restore();
+
+  const unlink = fs.unlink;
+  const failedCleanup = t.mock.method(fs, 'unlink', async (target) => {
+    if (target === path.join(root, '.cleanup-failed.lock')) {
+      t.mock.timers.tick(100);
+      throw Object.assign(new Error('synthetic lock cleanup error'), { code: 'EACCES' });
+    }
+    return unlink(target);
+  });
+  assert.equal((await create('cleanup-failed')).error?.code, 'ARTIFACT_WRITE_FAILED');
+  assert.deepEqual((await fs.readdir(root)).sort(), ['.cleanup-failed.lock', ...entries]);
+  failedCleanup.mock.restore();
+
+  const rename = fs.rename;
+  t.mock.method(fs, 'rename', async (from, to) => {
+    if (to === path.join(root, 'published')) t.mock.timers.tick(100);
+    return rename(from, to);
+  });
+  const published = await create('published');
+  assert.equal(published.status, 'executed');
+  assert.equal(published.verification.integrity, 'valid');
+});
+
+for (const sizeChange of ['grows', 'shrinks']) {
+  test(`MCP capsule proof rejects a source that ${sizeChange} during read`, async (t) => {
+    const fixture = await setup();
+    t.after(() => fs.rm(fixture, { recursive: true, force: true }));
+    const root = await fs.realpath(fixture);
+    const source = path.join(root, 'before.json');
+    const { size } = await fs.stat(source);
+    const open = fs.open;
+    let openedHandle;
+    let changed = false;
+    t.mock.method(fs, 'open', async (target, ...args) => {
+      const handle = await open(target, ...args);
+      if (target !== source) return handle;
+      openedHandle = handle;
+      const read = handle.read.bind(handle);
+      t.mock.method(handle, 'read', async (buffer, offset, length, position) => {
+        assert.equal(buffer.length, size + 1);
+        if (!changed) {
+          await fs.truncate(source, sizeChange === 'grows' ? size + 10 : size - 1);
+          changed = true;
+        }
+        return read(buffer, offset, length, position);
+      });
+      return handle;
+    });
+    await assert.rejects(createLinmasDispatcher()('linmas_proof_create', {
+      workspace_root: root, source_path: 'before.json', bundle_path: 'bundle', confirm_write: true,
+      reviewer: { label: 'Fixture', principal: null }, findings: [], statement: 'Review remains required.'
+    }), { toolCode: 'invalid_path', message: /changed while reading/ });
+    assert.equal(changed, true);
+    assert.equal(openedHandle.fd, -1);
+    await assert.rejects(fs.lstat(path.join(root, 'bundle')), { code: 'ENOENT' });
+  });
+}
+
+test('MCP capsule proof accepts a different realpath spelling for the same inode', async (t) => {
+  const fixture = await setup();
+  t.after(() => fs.rm(fixture, { recursive: true, force: true }));
+  const root = await fs.realpath(fixture);
+  const source = path.join(root, 'before.json');
+  const alternate = path.join(root, 'Before.json');
+  // Case-insensitive volumes can already resolve both spellings to the same file.
+  try { await fs.link(source, alternate); }
+  catch (cause) { if (cause?.code !== 'EEXIST') throw cause; }
+  const realpath = fs.realpath;
+  t.mock.method(fs, 'realpath', (target) => target === source ? Promise.resolve(alternate) : realpath(target));
+  const result = await createLinmasDispatcher()('linmas_proof_create', {
+    workspace_root: root, source_path: 'before.json', bundle_path: 'bundle', confirm_write: true,
+    reviewer: { label: 'Fixture', principal: null }, findings: [], statement: 'Review remains required.'
+  });
+  assert.equal(result.verification.integrity, 'valid');
 });
 
 test('offline tools classify invalid artifacts and decisions as input or contract failures', async (t) => {

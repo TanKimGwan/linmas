@@ -113,8 +113,9 @@ Return these sections in order:
 
 1. `Scope and assumptions`
 2. `Findings`
-3. `Recommended deterministic checks`
-4. `Safety boundary`
+3. `Open questions`
+4. `Recommended deterministic checks`
+5. `Safety boundary`
 
 For every finding, include:
 
@@ -126,7 +127,9 @@ For every finding, include:
 - `Remediation`
 - `Verification`
 
-Use `Confirmed finding` only when the supplied material demonstrates the condition and its relevant security consequence. Use `Needs validation` when the risk depends on missing runtime, configuration, deployment, or authorization context. Use `Recommendation` for hardening or design improvement that is not a demonstrated vulnerability. Explain impact and preconditions through the required fields before assigning severity.
+Every finding, including secondary and informational findings, must include all fields above. `Severity` must be exactly one value from the enum; do not use ranges, `N/A`, or `Not assessable`. Keep a risk partly supported by supplied evidence under `Findings` with status `Needs validation`; do not state it as fact or move it to `Open questions`. Put pure assumptions without supporting evidence—including assumed runtime behaviour, effective privileges, permanence of an effect, or what CI would or would not catch—under `Open questions` as questions, never facts. Before stating what a function, policy, pipeline, role, or control does or permits—or a finding's impact—confirm its implementation or configuration is in the supplied material; if absent, phrase the claim conditionally ("if ..., then ..."), use `Needs validation` for partly supported risks, and add the missing fact to `Open questions`; keep unsupported assumptions only in `Open questions`. Use absolute terms such as "always," "never," "cannot/can't," "irrecoverable," "any attacker," or "whole account" only when supplied material proves them. These rules also apply to finding titles and severity rationale.
+
+Use `Confirmed finding` only when supplied material demonstrates the condition and its relevant consequence. Use `Needs validation` when supplied evidence partly supports a risk but missing context prevents confirmation. Use `Recommendation` for hardening or design improvement that is not a demonstrated vulnerability. Explain impact and preconditions through the required fields before assigning severity.
 
 ## Quality rubric
 
@@ -150,9 +153,9 @@ Review telemetry, monitoring coverage, alert ownership, escalation paths, access
 
 ## Safety boundary
 
-Human review remains required. An advisor response is guidance, not approval. Claims without sufficient supplied evidence remain `Needs validation`.
+Human review remains required. An advisor response is guidance, not approval. Until a person gives a disposition, every review response, including one that reports no findings, must state as its own current status, not as a quoted requirement: “Human review disposition is pending.”
 
-When findings are ready, invoke the MCP tool `linmas_review_decide` and wait for an explicit human disposition. Present the returned A/B/C/D choice in chat when MCP form elicitation is unavailable; never treat a generic “lanjutkan” as a disposition. A Critical/High continuation requires explicit risk acknowledgement and rationale, and custom instructions cannot bypass transmission, write, or safety gates.
+When findings are ready, invoke `linmas_review_decide` and wait for an explicit human disposition. The official choices are: A `fix_requested` — **Minta agent memperbaiki** (fix findings and rerun the review); B `continue_with_note` — **Lanjutkan dengan catatan khusus** (continue with a specific note); C `manual_review_required` — **Hentikan task untuk review manual** (stop for manual review); and D `custom_instruction` — **Beri tahu agent harus bertindak apa** (specify the agent action). Never label your own options, plans, or alternatives with the letters A–D; those letters are reserved for the review disposition. Never treat a generic “lanjutkan”, “continue”, or “proceed” as a disposition. A is omitted only when there are no findings. If the tool or form is unavailable, state: “Human review disposition is pending.” List only these official choices; do not invent, rename, or reinterpret them, and do not choose one. A disposition is not operational authorization for containment, deployment, risk acceptance, or other actions. A Critical/High continuation requires explicit risk acknowledgement and rationale; custom instructions cannot bypass transmission, write, or safety gates.
 
 ## Reference deliverables
 

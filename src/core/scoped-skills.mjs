@@ -3,7 +3,7 @@ import { terminalSafe, terminalSafeLines } from './terminal-text.mjs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { assertInsideRoot } from './fs-utils.mjs';
-import { createScopedManifest, validateScopedManifest } from './manifest.mjs';
+import { createScopedManifest, readScopedManifest, validateScopedManifest } from './manifest.mjs';
 import { assertSafeDestructiveFilesystem, openSafeMutationAnchors, removeSafeLeaf } from './uninstall-skills.mjs';
 import { matchesSkillIdentifier } from './skill-catalog.mjs';
 import { LINMAS_VERSION } from './version.mjs';
@@ -19,10 +19,10 @@ function sameNode(left, right) {
   return Boolean(left && right && left.dev === right.dev && left.ino === right.ino);
 }
 
-function digestDirectory(directory) {
+export function digestDirectory(directory, entries) {
   const hash = createHash('sha256');
-  function walk(current, prefix = '') {
-    for (const name of fs.readdirSync(current).sort()) {
+  function walk(current, prefix = '', names = fs.readdirSync(current)) {
+    for (const name of [...names].sort()) {
       const fullPath = path.join(current, name);
       const relative = prefix ? `${prefix}/${name}` : name;
       const stat = fs.lstatSync(fullPath);
@@ -39,7 +39,7 @@ function digestDirectory(directory) {
       }
     }
   }
-  walk(directory);
+  walk(directory, '', entries);
   return hash.digest('hex');
 }
 
@@ -475,7 +475,7 @@ function copyTree(source, destination) {
   fs.cpSync(source, destination, { recursive: true, force: false, errorOnExist: true, dereference: false });
 }
 
-function writeSnapshotAt(parentAnchor, fileName, contents) {
+function writeSnapshotAt(parentAnchor, fileName, contents, { readIdentity = true } = {}) {
   parentAnchor.assertCurrent();
   const parent = parentAnchor.parentPath;
   const destination = path.join(parent, fileName);
@@ -486,12 +486,12 @@ function writeSnapshotAt(parentAnchor, fileName, contents) {
   const fd = fs.openSync(tempPath, 'wx', 0o600);
   const tempIdentity = fs.fstatSync(fd, { bigint: true });
   try {
-    fs.writeFileSync(fd, contents);
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
-  }
-  try {
+    try {
+      fs.writeFileSync(fd, contents);
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
     parentAnchor.assertCurrent();
     fs.renameSync(tempPath, destination);
   } catch (error) {
@@ -501,7 +501,7 @@ function writeSnapshotAt(parentAnchor, fileName, contents) {
     }
     throw error;
   }
-  return lstatMaybe(destination);
+  if (readIdentity) return lstatMaybe(destination);
 }
 
 function acquireScopeLock(scopeRoot) {
@@ -526,9 +526,30 @@ function acquireScopeLock(scopeRoot) {
       try { removeSafeLeaf(agentsRoot, path.join(agentsRoot, lockName), identity); }
       catch (cleanupCause) { cause.cleanupErrors = [...(cause.cleanupErrors ?? []), cleanupCause]; }
     }
+    if (!created && cause.code === 'EEXIST') {
+      throw new Error(`Scope lock at ${path.join(agentsRoot, lockName)}. If no Linmas installer or uninstaller is running in this scope, move the lock aside before retrying.`, { cause });
+    }
     throw cause;
   } finally { anchor.close(); }
   return () => removeSafeLeaf(agentsRoot, path.join(agentsRoot, lockName), identity);
+}
+
+export function updateScopedManifest(scopeRoot, scope, update) {
+  assertSafeDestructiveFilesystem();
+  const releaseLock = acquireScopeLock(scopeRoot);
+  const rootPath = path.join(scopeRoot, '.agents');
+  try {
+    return runAnchored({ rootPath, parentPath: rootPath }, (anchor) => {
+      const fileName = 'linmas-manifest.json';
+      const manifest = readScopedManifest(path.join(anchor.parentPath, fileName), scope);
+      return update(manifest, (next) => {
+        validateScopedManifest(next, scope);
+        writeSnapshotAt(anchor, fileName, `${JSON.stringify(next, null, 2)}\n`, { readIdentity: false });
+      }, anchor);
+    });
+  } finally {
+    releaseLock();
+  }
 }
 
 function ensurePlanDirectories(plan) {
@@ -892,14 +913,14 @@ export function applyScopedInstallPlan(plan, { allowReplaceUnmanaged = false, al
   }
 }
 
-export function planScopedUninstall({ manifest, targets, scope, scopeRoot, skillNames = [], agents, uninstallAll = false }) {
+export function planScopedUninstall({ manifest, targets, scope, scopeRoot, skillNames = [], agents, uninstallAll = false, allowMissingSkills = false }) {
   validateScopedManifest(manifest, scope);
   if (!uninstallAll && !skillNames.length) throw new Error('uninstall requires a skill or --all');
   const selectedAgents = normalizeAgents(agents);
   const selectedSkills = new Set(uninstallAll ? manifest.skills.map((skill) => skill.id) : skillNames.flatMap((name) => {
     const entry = manifest.skills.find((skill) => matchesSkillIdentifier(skill.id, name));
-    if (!entry) throw new Error(`skill is not managed in ${scope} scope: ${name}`);
-    return [entry.id];
+    if (!entry && !allowMissingSkills) throw new Error(`skill is not managed in ${scope} scope: ${name}`);
+    return entry ? [entry.id] : [];
   }));
   const operations = [];
   const skipped = [];

@@ -33,8 +33,8 @@
 
 ## Branch and release policy
 
-- [ ] This PR targets `dev`.
-- [ ] This is the dedicated `dev` → `main` promotion PR.
+- [ ] This PR comes from a short-lived branch and targets `main`.
+- [ ] Required CI checks pass before merge.
 - [ ] Release notes, version, or package metadata were updated when the change requires them.
 
 ## Checklist

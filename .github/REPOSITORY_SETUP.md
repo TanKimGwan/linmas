@@ -9,25 +9,18 @@ This document lists everything that must be reconfigured when creating a new `Ta
 ## 2. Branches
 
 - `main` — public-facing default, release-ready only.
-- `dev` — integration branch, normal PR target. Create after first push:
-
-  ```bash
-  git push -u origin main
-  git switch -c dev
-  git push -u origin dev
-  git switch main
-  ```
+- Create short-lived branches from `main`, open pull requests to `main`, and merge after required CI checks pass.
 
 ## 3. Branch Protection
 
-Both `main` and `dev` must be protected:
+Protect `main` with these settings:
 
-| Setting | main | dev |
-|---|---|---|
-| Require pull request before merging | ✅ | ✅ |
-| Required status checks — `verify` | ✅ | ✅ |
-| Block force pushes | ✅ | ✅ |
-| Block deletion | ✅ | ✅ |
+| Setting | main |
+|---|---|
+| Require pull request before merging | ✅ |
+| Required status checks — `verify` | ✅ |
+| Block force pushes | ✅ |
+| Block deletion | ✅ |
 
 Apply via GitHub web UI (Settings → Branches → Add rule) or with `gh`:
 
@@ -40,22 +33,15 @@ gh api repos/$REPO/branches/main/protection \
   --field enforce_admins=true \
   --field required_pull_request_reviews='{}' \
   --field restrictions=null
-
-gh api repos/$REPO/branches/dev/protection \
-  --method PUT \
-  --field required_status_checks='{"checks":[{"context":"verify"}],"strict":true}' \
-  --field enforce_admins=true \
-  --field required_pull_request_reviews='{}' \
-  --field restrictions=null
 ```
 
 > **Note:** Branch protection via API may require a GitHub plan that supports it. If the API returns an error, configure manually in the GitHub UI.
 
-### Promotion ancestry sync
+### Migrate an existing repository
 
-After a `dev` to `main` promotion is merged, `sync-main-to-dev.yml` checks whether the promotion commit is absent from `dev`. When needed, it creates a main-to-dev ancestry sync PR from a uniquely named automation branch. The workflow never merges the PR itself; normal protection and required checks still apply.
-
-Enable **Allow GitHub Actions to create and approve pull requests** under repository Actions settings so the workflow can create the synchronization PR.
+- Keep `main` as the default branch and require pull requests and CI to protect it from direct pushes.
+- Retarget open pull requests from `dev` to `main`, then remove the `dev` protection rule and delete the remote `dev` branch.
+- Update required status checks if their names change. The `verify` and `validate-target` job names are preserved, so keep both wherever they are already required.
 
 ## 4. Secrets
 
@@ -73,9 +59,10 @@ Enable **Allow GitHub Actions to create and approve pull requests** under reposi
 
 - Workflows are included in `.github/workflows/`.
 - Enable Actions in the new repo (Settings → Actions → Allow all actions).
-- After first push, confirm `ci.yml` runs on push/PR.
+- After the initial push, confirm `ci.yml` runs on pushes to `main` and on pull requests.
 - The `verify` status check is required by branch protection — it is the job name in `ci.yml`.
-- Confirm a promotion push can create a main-to-dev ancestry sync PR.
+- Confirm the `validate-target` check passes for a pull request to `main`.
+- Use the release workflow for publishing releases.
 
 ## 6. Repo Metadata
 
@@ -95,9 +82,7 @@ gh repo edit TanKimGwan/linmas \
 ## 7. After Setup Checklist
 
 - [ ] Default branch is `main`.
-- [ ] `dev` branch exists and is pushed.
 - [ ] `main` branch protection is configured (PR required, `verify` check, no force-push).
-- [ ] `dev` branch protection is configured (PR required, `verify` check, no force-push).
 - [ ] npm trusted publishing is connected to the release workflow.
 - [ ] `CODEX_API_KEY` secret and `LINMAS_EVAL_MODEL` variable are set for live evaluation.
 - [ ] GitHub Actions are enabled.

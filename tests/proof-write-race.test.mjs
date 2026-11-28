@@ -63,6 +63,99 @@ async function leftovers(root) {
   return (await fs.readdir(root)).filter((name) => name.startsWith('.'));
 }
 
+for (const point of ['lock stat', 'staging lstat', 'staging inode', 'claim lstat', 'parent inode']) {
+  test(`identity failure at ${point} leaves no workspace entries and permits retry`, { skip: skip && point === 'claim lstat' }, async (t) => {
+    const { root, source, receipt } = await fixture(t);
+    const destination = path.join(root, 'bundle');
+    const entries = await fs.readdir(root);
+    const failure = Object.assign(new Error('synthetic identity failure'), { code: 'EIO' });
+    let lockStats = 0;
+    const fsApi = {
+      ...fs,
+      async open(target, ...args) {
+        const handle = await fs.open(target, ...args);
+        if (point === 'lock stat' && target === path.join(root, '.bundle.lock')) {
+          const stat = handle.stat.bind(handle);
+          t.mock.method(handle, 'stat', async (options) => {
+            if (++lockStats === 1) throw failure;
+            return stat(options);
+          });
+        }
+        return handle;
+      },
+      async lstat(target, options) {
+        const stat = await fs.lstat(target, options);
+        if (point === 'staging lstat' && target.endsWith('.staging')) throw failure;
+        if (point === 'claim lstat' && target === destination) throw failure;
+        if ((point === 'parent inode' && target === root && options?.bigint) ||
+            (point === 'staging inode' && target.endsWith('.staging'))) stat.ino = 0n;
+        return stat;
+      }
+    };
+    await assert.rejects(writeProofBundle(destination, source, receipt, { fsApi }), {
+      category: 'write', message: /identity failure|identity could not be established|usable inode/
+    });
+    if (point === 'lock stat') assert.equal(lockStats, 2);
+    assert.deepEqual(await fs.readdir(root), entries);
+    assert.equal((await writeProofBundle(destination, source, receipt)).path, destination);
+  });
+}
+
+test('lock stat failure preserves a replacement lock and reports cleanup failure', async (t) => {
+  const { root, source, receipt } = await fixture(t);
+  const destination = path.join(root, 'bundle');
+  const lockPath = path.join(root, '.bundle.lock');
+  const fsApi = {
+    ...fs,
+    async open(target, ...args) {
+      const handle = await fs.open(target, ...args);
+      if (target === lockPath) {
+        t.mock.method(handle, 'stat', async () => {
+          await fs.rename(target, path.join(root, 'displaced-lock'));
+          await fs.writeFile(target, 'foreign lock');
+          throw Object.assign(new Error('synthetic stat failure'), { code: 'EIO' });
+        }, { times: 1 });
+      }
+      return handle;
+    }
+  };
+  await assert.rejects(writeProofBundle(destination, source, receipt, { fsApi }), {
+    category: 'write', exitCode: 2, message: 'proof bundle could not be written: cleanup failed'
+  });
+  assert.equal(await fs.readFile(lockPath, 'utf8'), 'foreign lock');
+});
+
+for (const missingBirthtime of ['zero', 'ctime']) {
+  test(`Linux proof writes and cleans up when birthtime is reported as ${missingBirthtime}`, { skip: process.platform !== 'linux' }, async (t) => {
+    const { root, source, receipt } = await fixture(t);
+    const destination = path.join(root, 'bundle');
+    const reportBirthtime = (stat) => {
+      stat.birthtimeNs = missingBirthtime === 'zero' ? 0n : stat.ctimeNs;
+      return stat;
+    };
+    const fsApi = {
+      ...fs,
+      async lstat(target, options) {
+        const stat = await fs.lstat(target, options);
+        return options?.bigint ? reportBirthtime(stat) : stat;
+      },
+      async open(target, ...args) {
+        const handle = await fs.open(target, ...args);
+        const stat = handle.stat.bind(handle);
+        t.mock.method(handle, 'stat', async (options) => reportBirthtime(await stat(options)));
+        return handle;
+      }
+    };
+    await assert.rejects(writeProofBundle(destination, source, receipt, {
+      fsApi: { ...fsApi, rename: failingMoveFs(destination).rename }
+    }), /synthetic rename failure/);
+    await assert.rejects(fs.lstat(destination), { code: 'ENOENT' });
+    assert.deepEqual(await leftovers(root), []);
+    await writeProofBundle(destination, source, receipt, { fsApi });
+    assert.equal((await verifyProofBundle(destination)).integrity, 'valid');
+  });
+}
+
 async function snapshot(target) {
   const stat = await fs.lstat(target);
   const entries = stat.isDirectory() && !stat.isSymbolicLink() ? (await fs.readdir(target)).sort() : null;
@@ -136,6 +229,26 @@ test('T12 A a directory that replaces the claimed destination is neither overwri
   assert.deepEqual(await leftovers(root), []);
 });
 
+test('a file that replaces the destination before claim lstat is preserved and rejected as already existing', { skip }, async (t) => {
+  const { root, source, receipt } = await fixture(t);
+  const destination = path.join(root, 'bundle');
+  const fsApi = {
+    ...fs,
+    async lstat(target, options) {
+      if (target === destination && options?.bigint) {
+        await fs.rmdir(target);
+        await fs.writeFile(target, 'other data');
+      }
+      return fs.lstat(target, options);
+    }
+  };
+  await assert.rejects(writeProofBundle(destination, source, receipt, { fsApi }), {
+    category: 'input', exitCode: 2, message: 'proof bundle destination already exists'
+  });
+  assert.equal(await fs.readFile(destination, 'utf8'), 'other data');
+  assert.deepEqual(await leftovers(root), []);
+});
+
 test('T12 A a failed move releases the claim and leaves no staging, lock, or partial bundle', { skip }, async (t) => {
   const { root, source, receipt } = await fixture(t);
   const destination = path.join(root, 'bundle');
@@ -144,6 +257,36 @@ test('T12 A a failed move releases the claim and leaves no staging, lock, or par
   await assert.rejects(fs.lstat(destination), { code: 'ENOENT' });
   assert.deepEqual(await leftovers(root), []);
 });
+
+for (const [operation, code] of [['open', 'EMFILE'], ['stat', 'EIO'], ['stat', 'ENOENT']]) {
+  test(`a failed publish still releases the claim when pinning ${operation} fails with ${code}`, { skip: process.platform !== 'linux' }, async (t) => {
+    const { root, source, receipt } = await fixture(t);
+    const destination = path.join(root, 'bundle');
+    const fsApi = failingMoveFs(destination);
+    fsApi.lstat = async (target, options) => {
+      const stat = await fs.lstat(target, options);
+      if (target === destination && options?.bigint) stat.birthtimeNs = stat.ctimeNs;
+      return stat;
+    };
+    let pinAttempts = 0;
+    fsApi.open = async (target, ...args) => {
+      if (target !== destination) return fs.open(target, ...args);
+      pinAttempts++;
+      const failure = Object.assign(new Error(`synthetic ${operation} failure`), { code });
+      if (operation === 'open') throw failure;
+      const handle = await fs.open(target, ...args);
+      t.mock.method(handle, 'stat', async () => { throw failure; });
+      return handle;
+    };
+    await assert.rejects(writeProofBundle(destination, source, receipt, { fsApi }), {
+      category: 'write', exitCode: 2, message: 'proof bundle could not be written: synthetic rename failure'
+    });
+    assert.equal(pinAttempts, 1);
+    await assert.rejects(fs.lstat(destination), { code: 'ENOENT' });
+    assert.deepEqual(await leftovers(root), []);
+    assert.equal((await writeProofBundle(destination, source, receipt)).path, destination);
+  });
+}
 
 test('T12 A cancellation between the claim and the move leaves nothing behind', { skip }, async (t) => {
   const { root, source, receipt } = await fixture(t);
@@ -159,6 +302,68 @@ test('T12 A cancellation between the claim and the move leaves nothing behind', 
   };
   await assert.rejects(writeProofBundle(destination, source, receipt, { fsApi, signal: controller.signal }), { name: 'AbortError' });
   await assert.rejects(fs.lstat(destination), { code: 'ENOENT' });
+  assert.deepEqual(await leftovers(root), []);
+});
+
+test('cancellation preserves a replacement at the private staging name', async (t) => {
+  const { root, source, receipt } = await fixture(t);
+  const destination = path.join(root, 'bundle');
+  const stage = path.join(root, '.bundle.fixture.staging');
+  const controller = new AbortController();
+  await assert.rejects(writeProofBundle(destination, source, receipt, {
+    randomId: () => 'fixture', signal: controller.signal,
+    async validateStage(target) {
+      assert.equal(target, stage);
+      await fs.rename(stage, path.join(root, 'displaced'));
+      await fs.mkdir(stage);
+      await fs.writeFile(path.join(stage, 'keep.txt'), 'foreign contents');
+      controller.abort();
+    }
+  }), (error) => {
+    assert.equal(error.category, 'write');
+    assert.match(error.message, /cleanup failed/);
+    assert.equal(error.cause.errors[0].name, 'AbortError');
+    assert.match(error.cause.errors[1].message, /staging directory changed/);
+    return true;
+  });
+  assert.equal(await fs.readFile(path.join(stage, 'keep.txt'), 'utf8'), 'foreign contents');
+  await assert.rejects(fs.lstat(destination), { code: 'ENOENT' });
+  await assert.rejects(fs.lstat(path.join(root, '.bundle.lock')), { code: 'ENOENT' });
+});
+
+test('cancellation surfaces an errno from staging cleanup', async (t) => {
+  const { root, source, receipt } = await fixture(t);
+  const destination = path.join(root, 'bundle');
+  const controller = new AbortController();
+  const denied = Object.assign(new Error('synthetic cleanup failure'), { code: 'EACCES' });
+  const fsApi = { ...fs, async rm() { throw denied; } };
+  await assert.rejects(writeProofBundle(destination, source, receipt, {
+    fsApi, signal: controller.signal, validateStage: () => controller.abort()
+  }), (error) => {
+    assert.equal(error.category, 'write');
+    assert.match(error.message, /cleanup failed/);
+    assert.equal(error.cause.errors[1], denied);
+    return true;
+  });
+  await assert.rejects(fs.lstat(destination), { code: 'ENOENT' });
+  await assert.rejects(fs.lstat(path.join(root, '.bundle.lock')), { code: 'ENOENT' });
+});
+
+test('cancellation after publication preserves the complete bundle', async (t) => {
+  const { root, source, receipt } = await fixture(t);
+  const destination = path.join(root, 'bundle');
+  const controller = new AbortController();
+  const fsApi = {
+    ...fs,
+    async rename(from, to) {
+      await fs.rename(from, to);
+      if (to === destination) controller.abort();
+    }
+  };
+  const result = await writeProofBundle(destination, source, receipt, { fsApi, signal: controller.signal });
+  assert.equal(result.path, destination);
+  assert.equal(controller.signal.aborted, true);
+  assert.equal((await verifyProofBundle(destination)).integrity, 'valid');
   assert.deepEqual(await leftovers(root), []);
 });
 
@@ -299,7 +504,9 @@ test('T13 B a third-party empty directory created before the put-back is not rep
       return fs.rename(from, to);
     }
   });
-  await assert.rejects(writeProofBundle(destination, source, receipt, { fsApi }), /could not be written/);
+  await assert.rejects(writeProofBundle(destination, source, receipt, { fsApi }), {
+    category: 'write', message: /^proof bundle could not be written: cleanup failed \(\.bundle\.[^/\\]+\.release\)$/
+  });
   assert.notEqual(thirdPartyIno, null);
   assert.equal((await fs.lstat(destination)).ino, thirdPartyIno, 'the third-party directory was replaced');
   // The swapped-in directory is kept, moved under the private release name.
@@ -329,30 +536,88 @@ test('T13 B a non-directory swapped in for the claim is put back without replaci
   assert.deepEqual(await leftovers(root), []);
 });
 
-test('T13 B a failed put-back removes its own empty claim and keeps the entry under the private name', { skip }, async (t) => {
+test('put-back reports the private release name if its own claim is replaced', { skip }, async (t) => {
   const { root, source, receipt } = await fixture(t);
   const destination = path.join(root, 'bundle');
-  let wrote = false;
+  let moved = false;
+  let inspections = 0;
   const fsApi = failingMoveFs(destination, {
     async rename(from, to) {
-      if (to === destination && from.endsWith('.release')) throw Object.assign(new Error('synthetic put-back failure'), { code: 'EIO' });
-      return fs.rename(from, to);
-    },
-    async rmdir(target) {
-      if (!wrote && target.endsWith('.release')) {
-        wrote = true;
-        await fs.writeFile(path.join(target, 'theirs.txt'), 'other data');
-      }
-      return fs.rmdir(target);
+      if (from === destination && to.endsWith('.release')) {
+        await fs.rename(destination, path.join(root, 'initial-claim'));
+        await fs.mkdir(destination);
+        await fs.writeFile(path.join(destination, 'foreign.txt'), 'preserve');
+        await fs.rename(destination, to);
+        moved = true;
+      } else await fs.rename(from, to);
     }
   });
-  await assert.rejects(writeProofBundle(destination, source, receipt, { fsApi }), /could not be written/);
-  assert.equal(wrote, true);
-  await assert.rejects(fs.lstat(destination), { code: 'ENOENT' });
-  const kept = await leftovers(root);
-  assert.equal(kept.length, 1);
-  assert.deepEqual(await fs.readdir(path.join(root, kept[0])), ['theirs.txt']);
+  fsApi.lstat = async (target, options) => {
+    if (moved && target === destination && options?.bigint && ++inspections === 2) {
+      await fs.rename(destination, path.join(root, 'put-back-claim'));
+      await fs.mkdir(destination);
+    }
+    return fs.lstat(target, options);
+  };
+  const releaseName = '.bundle.fixture.release';
+  await assert.rejects(writeProofBundle(destination, source, receipt, { fsApi, randomId: () => 'fixture' }), {
+    category: 'write', message: `proof bundle could not be written: cleanup failed (${releaseName})`
+  });
+  assert.deepEqual(await fs.readdir(destination), []);
+  assert.deepEqual(await leftovers(root), [releaseName]);
+  assert.equal(await fs.readFile(path.join(root, releaseName, 'foreign.txt'), 'utf8'), 'preserve');
 });
+
+for (const [removalCode, failClose] of [['ENOTEMPTY', false], ['EIO', false], ['ENOTEMPTY', true]]) {
+  test(`a put-back rename failure after rmdir ${removalCode}${failClose ? ' and a failed close' : ''} reports the private release name`, { skip: failClose ? process.platform !== 'linux' : skip }, async (t) => {
+    const { root, source, receipt } = await fixture(t);
+    const destination = path.join(root, 'bundle');
+    const releaseName = '.bundle.fixture.release';
+    const releasePath = path.join(root, releaseName);
+    const fsApi = failingMoveFs(destination, {
+      async rename(from, to) {
+        if (from === releasePath && to === destination) throw Object.assign(new Error('synthetic put-back failure'), { code: 'EIO' });
+        return fs.rename(from, to);
+      },
+      async rmdir(target) {
+        if (target === releasePath) {
+          await fs.writeFile(path.join(target, 'theirs.txt'), 'other data');
+          if (removalCode === 'EIO') throw Object.assign(new Error('synthetic cleanup failure'), { code: 'EIO' });
+        }
+        return fs.rmdir(target);
+      }
+    });
+    let closeAttempts = 0;
+    if (failClose) {
+      fsApi.lstat = async (target, options) => {
+        const stat = await fs.lstat(target, options);
+        if (target === destination && options?.bigint) stat.birthtimeNs = 0n;
+        return stat;
+      };
+      fsApi.open = async (target, ...args) => {
+        const handle = await fs.open(target, ...args);
+        if (target === destination) {
+          const stat = handle.stat.bind(handle);
+          t.mock.method(handle, 'stat', async (options) => Object.assign(await stat(options), { birthtimeNs: 0n }));
+          const close = handle.close.bind(handle);
+          t.mock.method(handle, 'close', async () => {
+            await close();
+            closeAttempts++;
+            throw Object.assign(new Error('synthetic close failure'), { code: 'EIO' });
+          });
+        }
+        return handle;
+      };
+    }
+    await assert.rejects(writeProofBundle(destination, source, receipt, { fsApi, randomId: () => 'fixture' }), {
+      category: 'write', exitCode: 2, message: `proof bundle could not be written: cleanup failed (${releaseName})`
+    });
+    await assert.rejects(fs.lstat(destination), { code: 'ENOENT' });
+    assert.equal(closeAttempts, Number(failClose));
+    assert.deepEqual(await leftovers(root), [releaseName]);
+    assert.equal(await fs.readFile(path.join(releasePath, 'theirs.txt'), 'utf8'), 'other data');
+  });
+}
 
 test('T13 round 2 B a swapped-in file is not put back over a third-party file at the destination', { skip }, async (t) => {
   const { root, source, receipt } = await fixture(t);
@@ -374,7 +639,9 @@ test('T13 round 2 B a swapped-in file is not put back over a third-party file at
       return fs.rename(from, to);
     }
   });
-  await assert.rejects(writeProofBundle(destination, source, receipt, { fsApi }), /could not be written/);
+  await assert.rejects(writeProofBundle(destination, source, receipt, { fsApi }), {
+    category: 'write', message: /^proof bundle could not be written: cleanup failed \(\.bundle\.[^/\\]+\.release\)$/
+  });
   assert.equal(swapped, true);
   assert.equal(await fs.readFile(destination, 'utf8'), 'third-party file', 'the third-party file was overwritten');
   const kept = await leftovers(root);

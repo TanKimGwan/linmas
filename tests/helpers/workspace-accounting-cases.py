@@ -151,7 +151,11 @@ with tempfile.TemporaryDirectory(prefix="linmas-accounting-case-") as temporary:
         assert transient.read_bytes() == content
 
     elif case == "scan-and-operation-deadlines":
-        for outer_deadline, maximum_calls in ((None, 6), (0.3, 3)):
+        # The directory listing order is filesystem-defined. When the stable
+        # entry is listed first, the clock read that computes the remaining
+        # retry wait is the one that reaches the scan deadline, and one
+        # confirming deadline check follows: seven clock reads instead of six.
+        for outer_deadline, maximum_calls in ((None, 7), (0.3, 3)):
             ticks = [0]
             def clock():
                 value = ticks[0] * 0.2

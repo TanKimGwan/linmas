@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import fs from 'node:fs/promises';
-import { realpathSync } from 'node:fs';
+import { constants as fsConstants, realpathSync } from 'node:fs';
+import { isUtf8 } from 'node:buffer';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { TextDecoder } from 'node:util';
@@ -13,10 +14,12 @@ import { preflightCapsuleDestination, writeReviewCapsule } from '../src/review/w
 import { validateReviewCapsule } from '../src/review/validate-capsule.mjs';
 import { evaluatePolicy } from '../src/policy/evaluate-policy.mjs';
 import { loadPolicyPack } from '../src/policy/load-pack.mjs';
-import { loadProofEvidence, sha256 } from '../src/proof/load-evidence.mjs';
-import { buildDecisionReceipt } from '../src/proof/validate-receipt.mjs';
+import { ProofError } from '../src/proof/errors.mjs';
+import { loadCodexSecurityEvidence } from '../src/proof/load-codex-scan.mjs';
+import { loadCapsuleEvidence, sha256 } from '../src/proof/load-evidence.mjs';
+import { assertReceiptFindingsMatchSource, buildDecisionReceipt } from '../src/proof/validate-receipt.mjs';
 import { verifyProofBundle } from '../src/proof/verify-bundle.mjs';
-import { writeProofBundle } from '../src/proof/write-bundle.mjs';
+import { unsignedProofBundleSize, writeProofBundle } from '../src/proof/write-bundle.mjs';
 import { normalizeProviderResponse } from '../src/review/normalize-response.mjs';
 import { toPublicReviewError } from '../src/review/public-error.mjs';
 import { prepareProviderExecution, createProviderRegistry } from '../src/providers/registry.mjs';
@@ -137,7 +140,7 @@ const TOOL_DEFINITIONS = Object.freeze([
   {
     name: 'linmas_proof_create',
     title: 'Create Linmas Proof Bundle',
-    description: 'Create an immutable local Proof Chain bundle from validated evidence after explicit write confirmation. It never claims proof of impact.',
+    description: 'Create an immutable local Proof Chain bundle from validated evidence after explicit write confirmation. Keep the workspace and destination parent stable during the call. It never claims proof of impact.',
     kind: 'write',
     inputSchema: commonSchema({
       required: ['workspace_root', 'source_path', 'bundle_path', 'reviewer', 'findings', 'statement', 'confirm_write'],
@@ -229,14 +232,14 @@ export function createLinmasDispatcher({
     try {
       const args = validateToolArguments(definition, rawArguments);
       const timeoutMs = args.timeout_ms ?? TOOL_TIMEOUTS[definition.kind].defaultMs;
-      const operation = (signal) => {
+      const operation = (signal, settleWrite) => {
         switch (name) {
           case 'linmas_review_prepare': return reviewPrepare(args);
           case 'linmas_review_decide': return reviewDecide(args, context.elicit, reviewReferences);
           case 'linmas_review_compare': return reviewCompare(args, signal);
           case 'linmas_policy_evaluate': return policyEvaluate(args, pluginRoot, signal);
           case 'linmas_proof_verify': return proofVerify(args, signal);
-          case 'linmas_proof_create': return proofCreate(args, signal);
+          case 'linmas_proof_create': return proofCreate(args, signal, settleWrite);
           case 'linmas_review_execute': return reviewExecute(args, pluginRoot, registry, env, signal, rememberReview, transmission);
           default: throw toolError('unknown_tool', 'unknown tool', undefined, {
             stage: 'argument-validation',
@@ -561,7 +564,7 @@ async function policyEvaluate(args, pluginRoot) {
 }
 
 async function proofVerify(args) {
-  const workspace = await validateWorkspaceRoot(args.workspace_root);
+  const workspace = await validateWorkspaceRoot(args.workspace_root, { requireIdentity: true });
   const bundle = await resolveExisting(workspace, args.bundle_path, 'proof bundle', { directory: true });
   await assertBoundedTree(bundle, MAX_PROOF_TREE_BYTES, 'proof bundle');
   const allowedSigners = args.allowed_signers_path
@@ -594,14 +597,67 @@ async function proofVerify(args) {
   };
 }
 
-async function proofCreate(args, signal) {
-  const workspace = await validateWorkspaceRoot(args.workspace_root);
+async function proofCreate(args, signal, settleWrite) {
+  const workspace = await validateWorkspaceRoot(args.workspace_root, { requireIdentity: true });
   throwIfAborted(signal);
-  const sourcePath = await resolveExisting(workspace, args.source_path, 'proof source');
+  const sourcePath = resolveRelative(workspace, args.source_path, 'proof source');
+  try { await assertNoSymlinkComponents(workspace, sourcePath, { allowMissing: false }); }
+  catch (cause) { throw proofPathError(cause, 'proof source could not be resolved'); }
   throwIfAborted(signal);
-  await assertBoundedTree(sourcePath, MAX_PROOF_TREE_BYTES, 'proof source');
+  const sourceFiles = new Map();
+  const sourceStat = await assertBoundedTree(sourcePath, MAX_PROOF_TREE_BYTES, 'proof source', sourceFiles);
   throwIfAborted(signal);
   const destination = await prepareNewDirectory(workspace, args.bundle_path, 'proof bundle');
+  throwIfAborted(signal);
+  const directory = sourceStat.isDirectory();
+  const sourceAccessError = async (target, cause) => {
+    const fsCause = cause?.toolCode === 'invalid_path' ? cause.cause : cause;
+    // The scan loader inspects only its root and the three required JSON files.
+    if (directory && target !== sourcePath && fsCause?.code === 'ENOENT') {
+      await assertCheckedProofPath(sourcePath, sourceStat, 'proof source');
+      return invalidSealedScan(cause, `${path.basename(target)} is required`);
+    }
+    return proofPathError(cause, 'proof source could not be read');
+  };
+  const fsApi = {
+    async lstat(target) {
+      try { return await fs.lstat(target); }
+      catch (cause) { throw await sourceAccessError(target, cause); }
+    },
+    readFile: (target) => readCheckedProofFile(target, sourceFiles.get(target)).catch(async (cause) => { throw await sourceAccessError(target, cause); })
+  };
+  let source;
+  try {
+    if (directory) {
+      await assertCheckedProofPath(sourcePath, sourceStat, 'proof source');
+      source = await awaitWithAbort(signal, () => loadCodexSecurityEvidence(sourcePath, { fsApi }));
+      await assertCheckedProofPath(sourcePath, sourceStat, 'proof source');
+    } else {
+      source = await awaitWithAbort(signal, () => loadCapsuleEvidence(sourcePath, { fsApi }));
+    }
+  } catch (cause) {
+    if (cause instanceof ProofError && cause.cause?.toolCode) throw cause.cause;
+    if (directory && cause instanceof ProofError) {
+      await assertCheckedProofPath(sourcePath, sourceStat, 'proof source');
+      throw invalidSealedScan(cause);
+    }
+    throw cause;
+  }
+  const now = new Date();
+  let receipt;
+  try {
+    receipt = buildDecisionReceipt({
+      subject: { kind: source.kind, sha256: source.sourceSha256 },
+      reviewer: args.reviewer,
+      findings: args.findings,
+      statement: args.statement,
+      now
+    });
+    assertReceiptFindingsMatchSource(source.findings, receipt.findings);
+  } catch (cause) { throw toolError('invalid_input', 'proof decision receipt is invalid', cause); }
+  if (unsignedProofBundleSize(source, receipt, now) > MAX_PROOF_TREE_BYTES) {
+    throw toolError('input_too_large', 'proof bundle exceeds the bounded size limit');
+  }
   throwIfAborted(signal);
   if (!args.confirm_write) {
     return {
@@ -613,31 +669,18 @@ async function proofCreate(args, signal) {
       write: { confirmed: false, sourcePath: args.source_path, bundlePath: args.bundle_path, signing: false }
     };
   }
-  throwIfAborted(signal);
-  const source = await awaitWithAbort(signal, () => loadProofEvidence(sourcePath));
-  throwIfAborted(signal);
-  let receipt;
-  try {
-    receipt = buildDecisionReceipt({
-      subject: { kind: source.kind, sha256: source.sourceSha256 },
-      reviewer: args.reviewer,
-      findings: args.findings,
-      statement: args.statement
-    });
-  } catch (cause) { throw toolError('invalid_input', 'proof decision receipt is invalid', cause); }
-  throwIfAborted(signal);
-  let created;
-  try {
-    throwIfAborted(signal);
-    created = await writeProofBundle(destination, source, receipt, { signal });
-    throwIfAborted(signal);
-  } catch (error) {
-    if (signal?.aborted && created?.path) await fs.rm(created.path, { recursive: true, force: true }).catch(() => {});
-    throw error;
-  }
-  throwIfAborted(signal);
-  const verified = await awaitWithAbort(signal, () => verifyProofBundle(created.path));
-  throwIfAborted(signal);
+  let verified;
+  settleWrite();
+  await writeProofBundle(destination, source, receipt, {
+    now, signal,
+    async validateStage(stage) {
+      await awaitWithAbort(signal, () => assertBoundedTree(stage, MAX_PROOF_TREE_BYTES, 'proof bundle'));
+      verified = await awaitWithAbort(signal, () => verifyProofBundle(stage));
+    }
+  }).catch((cause) => {
+    if (cause?.code === 'ABORT_ERR' && signal.aborted) throw signal.reason;
+    throw cause;
+  });
   return {
     status: 'executed',
     operation: 'proof_create',
@@ -653,6 +696,12 @@ async function proofCreate(args, signal) {
       manifestSha256: verified.manifestSha256
     }
   };
+}
+
+function invalidSealedScan(cause, detail = cause.message) {
+  return toolError('contract_violation', `proof source directory must be a valid sealed Codex Security scan: ${detail}`, cause, {
+    reasonCode: 'SEALED_CODEX_SCAN_INVALID', field: 'source_path'
+  });
 }
 
 async function reviewExecute(args, pluginRoot, registry, env, signal, rememberReview, transmission) {
@@ -857,18 +906,26 @@ async function loadPolicyForArguments(args, workspace, pluginRoot) {
   } catch (cause) { throw toolError('contract_violation', 'policy pack failed Linmas validation', cause); }
 }
 
-async function validateWorkspaceRoot(rawRoot) {
+async function validateWorkspaceRoot(rawRoot, { requireIdentity = false } = {}) {
   const requested = path.resolve(rawRoot);
   if (BROAD_ROOTS.has(requested) || requested === path.parse(requested).root) throw toolError('invalid_path', 'workspace_root is too broad');
   let stat;
-  try { stat = await fs.lstat(requested); } catch { throw toolError('invalid_path', 'workspace_root is not accessible'); }
+  try { stat = await fs.lstat(requested, requireIdentity ? { bigint: true } : undefined); } catch { throw toolError('invalid_path', 'workspace_root is not accessible'); }
   if (stat.isSymbolicLink()) throw toolError('invalid_path', 'workspace_root must not resolve through a symlink');
   if (!stat.isDirectory()) throw toolError('invalid_path', 'workspace_root must be a regular directory');
   // Canonicalize inherited prefixes (e.g. macOS /var -> /private/var) so benign
-  // system symlinks are accepted; all later workspace-relative checks and writes
-  // then operate on the canonical root, so paths land exactly where inspected.
+  // system symlinks are accepted. Later path-based operations assume a stable workspace.
   let root;
-  try { root = await fs.realpath(requested); } catch { throw toolError('invalid_path', 'workspace_root could not be resolved'); }
+  try { root = await fs.realpath(requested); }
+  catch (cause) { throw toolError('invalid_path', 'workspace_root could not be resolved', cause); }
+  if (requireIdentity) {
+    let canonical;
+    try { canonical = await fs.lstat(root, { bigint: true }); }
+    catch (cause) { throw toolError('invalid_path', 'workspace_root could not be resolved', cause); }
+    if (!canonical.isDirectory() || stat.ino === 0n || stat.dev !== canonical.dev || stat.ino !== canonical.ino) {
+      throw toolError('invalid_path', 'workspace_root changed during resolution');
+    }
+  }
   if (BROAD_ROOTS.has(root) || root === path.parse(root).root) throw toolError('invalid_path', 'workspace_root is too broad');
   return root;
 }
@@ -897,7 +954,7 @@ async function prepareNewDirectory(workspace, rawPath, label) {
   return target;
 }
 
-async function assertNoSymlinkComponents(workspace, target, { allowWorkspaceRoot = false } = {}) {
+async function assertNoSymlinkComponents(workspace, target, { allowWorkspaceRoot = false, allowMissing = true } = {}) {
   const relative = path.relative(workspace, target);
   if ((!allowWorkspaceRoot && relative === '') || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) throw toolError('invalid_path', 'path is outside workspace_root');
   let current = workspace;
@@ -907,28 +964,117 @@ async function assertNoSymlinkComponents(workspace, target, { allowWorkspaceRoot
       const stat = await fs.lstat(current);
       if (stat.isSymbolicLink()) throw toolError('invalid_path', 'path contains a symlink');
     } catch (cause) {
-      if (cause?.code === 'ENOENT') break;
+      if (allowMissing && cause?.code === 'ENOENT') break;
       throw cause;
     }
   }
 }
 
-async function assertBoundedTree(target, maxBytes, label, state = { bytes: 0, entries: 0 }) {
-  let stat;
-  try { stat = await fs.lstat(target); } catch { throw toolError('invalid_path', `${label} could not be inspected`); }
-  if (stat.isSymbolicLink()) throw toolError('invalid_path', `${label} contains a symlink`);
-  state.entries += 1;
-  if (state.entries > 4096) throw toolError('input_too_large', `${label} contains too many entries`);
-  if (stat.isFile()) {
-    state.bytes += stat.size;
-    if (state.bytes > maxBytes) throw toolError('input_too_large', `${label} exceeds the bounded size limit`);
-    return state;
+function proofPathError(cause, message) {
+  const errno = Number.isInteger(cause?.errno) || /^E[A-Z0-9]+$/.test(cause?.code ?? '');
+  return errno ? toolError('invalid_path', message, cause) : cause;
+}
+
+function sameProofSnapshot(checked, current) {
+  // Reject filesystems that report inode 0, which cannot establish identity.
+  return checked.ino !== 0n && checked.dev === current.dev && checked.ino === current.ino
+    && checked.mode === current.mode && checked.size === current.size
+    && checked.birthtimeNs === current.birthtimeNs && checked.mtimeNs === current.mtimeNs
+    && checked.ctimeNs === current.ctimeNs;
+}
+
+async function assertCheckedProofPath(target, checked, label) {
+  // The target was constructed under the canonical workspace root.
+  try {
+    const real = await fs.realpath(target);
+    // A different spelling can be legitimate on a case-insensitive volume.
+    if (real !== target) await assertNoSymlinkComponents(path.parse(target).root, target, { allowMissing: false });
+    if (sameProofSnapshot(checked, await fs.lstat(real, { bigint: true }))) {
+      if (real === target || sameProofSnapshot(checked, await fs.lstat(target, { bigint: true }))) return;
+    }
+  } catch (cause) {
+    throw proofPathError(cause, `${label} could not be resolved`);
   }
-  if (!stat.isDirectory()) throw toolError('invalid_path', `${label} contains a non-regular entry`);
-  for (const entry of await fs.readdir(target, { withFileTypes: true })) {
-    await assertBoundedTree(path.join(target, entry.name), maxBytes, label, state);
+  throw toolError('invalid_path', `${label} changed after inspection`);
+}
+
+async function readCheckedProofFile(target, checked) {
+  if (!checked?.isFile()) throw toolError('invalid_path', 'proof source file was not inspected');
+  await assertCheckedProofPath(target, checked, 'proof source file');
+  // Windows Node lacks these flags. As in Codex auth inspection, authenticate the handle before reading it.
+  const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fsConstants;
+  if (process.platform !== 'win32' && (!Number.isInteger(O_NOFOLLOW) || !Number.isInteger(O_NONBLOCK))) {
+    throw toolError('invalid_path', 'safe proof source file open is unavailable');
   }
-  return state;
+  const flags = O_RDONLY | (O_NOFOLLOW ?? 0) | (O_NONBLOCK ?? 0);
+  try {
+    const handle = await fs.open(target, flags);
+    try {
+      const opened = await handle.stat({ bigint: true });
+      if (!opened.isFile() || !sameProofSnapshot(checked, opened)) throw toolError('invalid_path', 'proof source file changed before reading');
+      await assertCheckedProofPath(target, checked, 'proof source file');
+
+      // Read at most the checked size plus one byte to detect growth.
+      const bytes = Buffer.alloc(Number(checked.size) + 1);
+      let offset = 0;
+      while (offset < bytes.length) {
+        const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+        if (bytesRead === 0) break;
+        offset += bytesRead;
+      }
+      if (BigInt(offset) !== checked.size || !sameProofSnapshot(checked, await handle.stat({ bigint: true }))) {
+        throw toolError('invalid_path', 'proof source file changed while reading');
+      }
+      await assertCheckedProofPath(target, checked, 'proof source file');
+      return bytes.subarray(0, offset);
+    } finally { await handle.close(); }
+  } catch (cause) {
+    throw proofPathError(cause, 'proof source file could not be read');
+  }
+}
+
+async function assertBoundedTree(target, maxBytes, label, files) {
+  let bytes = 0n;
+  let entries = 0;
+  const directories = [];
+  async function inspect(candidate) {
+    let stat;
+    try { stat = await fs.lstat(candidate, { bigint: true }); }
+    catch (cause) { throw proofPathError(cause, `${label} could not be inspected`); }
+    if (stat.isSymbolicLink()) throw toolError('invalid_path', `${label} contains a symlink`);
+    if (++entries > 4096) throw toolError('input_too_large', `${label} contains too many entries`);
+    if (stat.isDirectory()) directories.push([candidate, stat]);
+    else if (stat.isFile()) {
+      bytes += stat.size;
+      if (bytes > BigInt(maxBytes)) throw toolError('input_too_large', `${label} exceeds the bounded size limit`);
+      files?.set(candidate, stat);
+    } else throw toolError('invalid_path', `${label} contains a non-regular entry`);
+    return stat;
+  }
+
+  const rootStat = await inspect(target);
+  // Keep one Dir open at a time, including when the tree is deeply nested.
+  for (const [directory, stat] of directories) {
+    await assertCheckedProofPath(directory, stat, label);
+    try {
+      const dir = await fs.opendir(directory, { encoding: 'buffer' });
+      try {
+        await assertCheckedProofPath(directory, stat, label);
+        let entry;
+        while ((entry = await dir.read()) !== null) {
+          if (!isUtf8(entry.name)) throw toolError('invalid_path', `${label} contains a name that is not UTF-8`);
+          await inspect(path.join(directory, entry.name.toString('utf8')));
+        }
+      } finally { await dir.close(); }
+    } catch (cause) {
+      // Node can fail to construct a Buffer-named Dirent when the filesystem omits its type.
+      if (cause?.code === 'ERR_INVALID_ARG_TYPE') throw toolError('invalid_path', `${label} could not be listed with raw names`, cause);
+      throw proofPathError(cause, `${label} could not be listed`);
+    }
+    // ponytail: fs.Dir exposes no descriptor. Recheck after listing until Node supports handle-relative traversal.
+    await assertCheckedProofPath(directory, stat, label);
+  }
+  return rootStat;
 }
 
 function resolveRelative(workspace, rawPath, label) {
@@ -957,16 +1103,19 @@ function boundedOutput(value) {
 function withTimeout(operation, timeoutMs) {
   const controller = new AbortController();
   let timer;
+  let settlingWrite = false;
   const operationPromise = Promise.resolve()
-    .then(() => operation(controller.signal))
+    .then(() => operation(controller.signal, () => { settlingWrite = true; }))
     .then((result) => {
-      throwIfAborted(controller.signal);
+      if (!settlingWrite) throwIfAborted(controller.signal);
       return result;
     });
   const timeoutPromise = new Promise((_, reject) => {
     timer = setTimeout(() => {
-      controller.abort(toolError('timeout', 'tool operation timed out'));
-      reject(toolError('timeout', 'tool operation timed out'));
+      const error = toolError('timeout', 'tool operation timed out');
+      controller.abort(error);
+      // Proof writes settle after cleanup, or complete if their rename is already in flight.
+      if (!settlingWrite) reject(error);
     }, timeoutMs);
   });
   return Promise.race([operationPromise, timeoutPromise]).finally(() => clearTimeout(timer));
